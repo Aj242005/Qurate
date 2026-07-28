@@ -20,7 +20,7 @@ export default function GlassCard({ children, className, hover = false, glow = '
       whileHover={hover ? { y: -3, transition: { duration: 0.2 } } : undefined}
       onClick={onClick}
       className={cn(
-        'glass rounded-2xl p-6',
+        'glass rounded-xl p-6',
         glow === 'purple' && 'glow-purple',
         glow === 'cyan' && 'glow-cyan',
         hover && 'cursor-pointer transition-colors duration-200 hover:border-[var(--primary)]/40',

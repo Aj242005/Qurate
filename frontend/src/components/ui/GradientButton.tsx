@@ -47,7 +47,7 @@ export default function GradientButton({
         whileTap={{ scale: 0.98 }}
         transition={{ duration: 0.18, ease: 'easeOut' }}
         className={cn(
-          'focus-ring inline-flex items-center justify-center rounded-xl font-semibold transition-colors duration-200 disabled:cursor-not-allowed disabled:opacity-50',
+          'focus-ring inline-flex items-center justify-center rounded-lg font-semibold transition-colors duration-200 disabled:cursor-not-allowed disabled:opacity-50',
           sizeClasses[size],
           variantClasses[variant],
           className
