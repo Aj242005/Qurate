@@ -9,14 +9,12 @@ envVarGroups:
         generateValue: true
       - key: PROCEDURE_ADMIN_TOKEN
         generateValue: true
-      - key: SNAPSHOT_ENCRYPTION_KEY
-        generateValue: true
 
 services:
   - type: web
     name: qurate-api
     runtime: docker
-    plan: 0.5c-512mb
+    plan: free
     dockerfilePath: ./backend-py/Dockerfile
     dockerContext: ./backend-py
     healthCheckPath: /
@@ -24,6 +22,8 @@ services:
       - fromGroup: qurate-generated-secrets
       - key: ENVIRONMENT
         value: production
+      - key: SNAPSHOTS_ENABLED
+        value: "false"
       - key: CORS_ALLOWED_ORIGINS
         sync: false
       - key: MONGO_URI
@@ -52,49 +52,8 @@ services:
           type: keyvalue
           name: qurate-redis
           property: port
-      - key: SNAPSHOT_WORKER_HOST
-        fromService:
-          type: pserv
-          name: qurate-snapshot-worker
-          property: hostport
-
-  - type: pserv
-    name: qurate-snapshot-worker
-    runtime: docker
-    plan: 0.5c-512mb
-    dockerfilePath: ./backend-py/snapshot-worker/Dockerfile
-    dockerContext: ./backend-py/snapshot-worker
-    disk:
-      name: qurate-snapshots
-      mountPath: /snapshots
-      sizeGB: 10
-    envVars:
-      - fromGroup: qurate-generated-secrets
-      - key: SNAPSHOT_DIR
-        value: /snapshots
-      - key: POSTGRES_HOST
-        fromService:
-          type: web
-          name: qurate-api
-          envVarKey: POSTGRES_HOST
-      - key: POSTGRES_USER
-        fromService:
-          type: web
-          name: qurate-api
-          envVarKey: POSTGRES_USER
-      - key: POSTGRES_PASSWORD
-        fromService:
-          type: web
-          name: qurate-api
-          envVarKey: POSTGRES_PASSWORD
-      - key: POSTGRES_PORT
-        fromService:
-          type: web
-          name: qurate-api
-          envVarKey: POSTGRES_PORT
-
   - type: keyvalue
     name: qurate-redis
+    plan: free
     ipAllowList: []
     maxmemoryPolicy: noeviction
-    persistenceMode: journal-snapshot
