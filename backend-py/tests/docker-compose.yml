@@ -1,0 +1,102 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: qurate_test_admin
+      POSTGRES_PASSWORD: qurate-test-only-password
+    ports:
+      - "55432:5432"
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U qurate_test_admin"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "56379:6379"
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  mongo:
+    image: mongo:7
+    ports:
+      - "57017:27017"
+    tmpfs:
+      - /data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  snapshot-init:
+    image: postgres:16-alpine
+    user: "0:0"
+    command: ["sh", "-c", "mkdir -p /snapshots && chown postgres:postgres /snapshots"]
+    volumes:
+      - test-snapshots:/snapshots
+    restart: "no"
+
+  postgres-snapshots:
+    build:
+      context: ../snapshot-worker
+    user: postgres
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_USER: qurate_test_admin
+      POSTGRES_PASSWORD: qurate-test-only-password
+      POSTGRES_APP_ROLE_SECRET: test-only-role-secret
+      SNAPSHOT_ENCRYPTION_KEY: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+      SNAPSHOT_DIR: /snapshots
+    volumes:
+      - test-snapshots:/snapshots
+    depends_on:
+      postgres:
+        condition: service_healthy
+      snapshot-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/health', timeout=2)"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  test-runner:
+    image: qurate-backend:latest
+    profiles: ["test"]
+    working_dir: /app
+    entrypoint: ["sh", "-c"]
+    command: ["pip install --quiet --root-user-action=ignore pytest && python -m pytest /tests -q -p no:cacheprovider"]
+    environment:
+      PYTHONPATH: /app
+      QURATE_INTEGRATION: "1"
+      QURATE_TEST_POSTGRES_HOST: postgres
+      QURATE_TEST_POSTGRES_PORT: "5432"
+      QURATE_TEST_MONGO_URI: mongodb://mongo:27017
+      QURATE_TEST_REDIS_HOST: redis
+      QURATE_TEST_REDIS_PORT: "6379"
+      QURATE_TEST_SNAPSHOT_WORKER_URL: http://postgres-snapshots:8765
+    volumes:
+      - ../tests:/tests:ro
+      - ../evals:/app/evals:ro
+      - ../.env:/app/.env:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      mongo:
+        condition: service_healthy
+      postgres-snapshots:
+        condition: service_healthy
+
+volumes:
+  test-snapshots:

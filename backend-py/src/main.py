@@ -1,7 +1,16 @@
-from fastapi import FastAPI, Response, Request, UploadFile, File, HTTPException
+from fastapi import FastAPI, Response, Request, UploadFile, File, HTTPException, Header
+from fastapi.responses import StreamingResponse
+from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
 from dotenv import load_dotenv
+import asyncio
+import json
+import secrets
 import os
+import hashlib
+import hmac
+import uuid
+from datetime import datetime, timezone
 from models import falseRes, userModel, trueRes, payload, promptModel
 from utils import generateuuid, password
 from db import mongo
@@ -9,8 +18,8 @@ from utils.jwt import JWToken
 from redisdb.redis_main import RedisBasic
 from postgresdb.main_postgres import Postgres, _safe_db_name
 from agents.agent import Agent
+from agents.snapshots import SnapshotStore
 from decorators.auth import authentication_decorator
-from pydantic import SecretStr
 
 load_dotenv()
 
@@ -20,7 +29,8 @@ def _clean_env(val: str | None) -> str:
     return str(val).strip().strip('"').strip("'")
 
 mongo_uri        = _clean_env(os.getenv("MONGO_URI"))
-gemini_api       = _clean_env(os.getenv("GEMINI_API_KEY"))
+openrouter_api   = _clean_env(os.getenv("OPENROUTER_API_KEY"))
+openrouter_model = _clean_env(os.getenv("OPENROUTER_MODEL"))
 access_secret    = _clean_env(os.getenv("ACCESS_TOKEN_SECRET_KEY"))
 access_duration  = int(_clean_env(os.getenv("ACCESS_TOKEN_DURATION", "60")))
 refresh_secret   = _clean_env(os.getenv("REFRESH_TOKEN_SECRET_KEY") or os.getenv("REFRESH_TOKNE_SECRET_KEY"))
@@ -29,15 +39,25 @@ postgres_pass    = _clean_env(os.getenv("POSTGRES_PASSWORD"))
 postgres_host    = _clean_env(os.getenv("POSTGRES_HOST", "localhost"))
 postgres_user    = _clean_env(os.getenv("POSTGRES_USER", "defaultUser@Qurate"))
 postgres_port    = int(_clean_env(os.getenv("POSTGRES_PORT", "5432")))
+postgres_role_secret = _clean_env(os.getenv("POSTGRES_APP_ROLE_SECRET") or postgres_pass)
+procedure_admin_token = _clean_env(os.getenv("PROCEDURE_ADMIN_TOKEN"))
 
 server = FastAPI()
 
+cors_origins = [
+    origin.strip().rstrip("/")
+    for origin in _clean_env(os.getenv("CORS_ALLOWED_ORIGINS")).split(",")
+    if origin.strip()
+]
+if not cors_origins and os.getenv("ENVIRONMENT", "development").lower() != "production":
+    cors_origins = ["http://localhost:5173", "http://127.0.0.1:5173"]
+
 server.add_middleware(
     CORSMiddleware,
-    allow_origin_regex="https?://.*",
+    allow_origins=cors_origins,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-    allow_headers=["Content-Type", "accesstoken", "refreshtoken", "Authorization", "Accept"],
+    allow_headers=["Content-Type", "accesstoken", "refreshtoken", "Authorization", "Accept", "X-Procedure-Admin-Token"],
     expose_headers=["accesstoken", "refreshtoken"], 
 )
 
@@ -45,22 +65,58 @@ mongo_db      = mongo.MongoDB(mongo_uri)
 access_token  = JWToken(secret=access_secret,  duration=access_duration,  typeof="access")
 refresh_token = JWToken(secret=refresh_secret, duration=refresh_duration, typeof="refresh")
 redis_client  = RedisBasic()
-llm_agent     = Agent(api_key=SecretStr(gemini_api))
-
-admin_postgres = Postgres(
-    password=postgres_pass,
-    dbname="postgres",
-    host=postgres_host,
-    user=postgres_user,
+llm_agent     = Agent(
+    api_key=openrouter_api, model=openrouter_model,
+    schema_cache=redis_client, vector_store=mongo_db,
 )
+snapshot_store = SnapshotStore(postgres_role_secret)
+
+def _database_role(dbname: str) -> tuple[str, str]:
+    role_name = "q_" + hashlib.sha256(dbname.encode("utf-8")).hexdigest()[:32]
+    role_password = hmac.new(
+        postgres_role_secret.encode("utf-8"), role_name.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+    return role_name, role_password
+
+
+def _provision_user_db(email: str) -> None:
+    _provision_user_database(_safe_db_name(email))
+
+
+def _provision_user_database(dbname: str) -> None:
+    role_name, role_password = _database_role(dbname)
+    admin_db = Postgres(
+        password=postgres_pass, dbname="postgres", host=postgres_host,
+        user=postgres_user, port=postgres_port,
+    )
+    try:
+        admin_db.provisionUserDatabase(dbname, role_name, role_password)
+        redis_client.markDatabaseRoleReady(dbname)
+    finally:
+        admin_db.close()
 
 
 def _open_user_db(email: str) -> Postgres:
+    return _open_user_database(_safe_db_name(email))
+
+
+def _open_user_database(dbname: str) -> Postgres:
+    role_name, role_password = _database_role(dbname)
+    try:
+        if not redis_client.isDatabaseRoleReady(dbname):
+            _provision_user_database(dbname)
+    except Exception:
+        raise
     return Postgres(
-        password=postgres_pass,
-        dbname=_safe_db_name(email),
-        host=postgres_host,
-        user=postgres_user,
+        password=role_password, dbname=dbname, host=postgres_host,
+        user=role_name, port=postgres_port,
+    )
+
+
+def _open_admin_database(dbname: str) -> Postgres:
+    return Postgres(
+        password=postgres_pass, dbname=dbname, host=postgres_host,
+        user=postgres_user, port=postgres_port,
     )
 
 
@@ -105,9 +161,10 @@ def signUp(user: userModel.UserRes):
 
     response = mongo_db.addUserInfoToDB(user_model)
 
-    db_provision = admin_postgres.createUserDatabase(user.email)
-    if db_provision.status != 201:
-        print(f"[WARN] Could not create sandbox DB for {user.email}: {db_provision.message}")
+    try:
+        _provision_user_db(user.email)
+    except Exception as e:
+        print(f"[WARN] Could not provision sandbox DB for {user.email}: {e}")
 
     return response
 
@@ -194,21 +251,23 @@ def refreshTokenGeneration(response: Response, request: Request) -> falseRes.Err
         raise HTTPException(status_code=404, detail="Refresh Token not found in the headers")
 
 
-async def _prompt2query_handler( body: promptModel.PromptRequest, request: Request, verifiedObj: dict) -> dict | falseRes.ErrRes :
+async def _prompt2query_handler(body: promptModel.PromptRequest, request: Request, verifiedObj: dict, progress=None) -> dict | falseRes.ErrRes:
     """
     Core handler (decorated separately so the decorator wraps cleanly).
     Pipeline:
       1. Resolve user identity from verified JWT payload.
       2. Load chat history from Mongo.
       3. Open user's sandboxed Postgres DB.
-      4. Run agent (SQL gen → security audit → execute → format).
+      4. Run the single-call plan through deterministic SQL validation and read-only execution.
       5. Persist both sides of the conversation to Mongo.
       6. Return typed response.
     """
     email   = str(verifiedObj.get("email"))
     user_id = str(verifiedObj.get("user_id"))
+    if progress:
+        progress("Opening your database…")
 
-    history_res = mongo_db.getChatHistory(user_id=user_id, limit=20)
+    history_res = mongo_db.getChatHistory(user_id=user_id, limit=200)
     chat_history: list[dict] = history_res.get("anotherValid") or []
 
     try:
@@ -221,12 +280,13 @@ async def _prompt2query_handler( body: promptModel.PromptRequest, request: Reque
         )
 
     try:
-        db_name    = _safe_db_name(email)
         agent_res  = llm_agent.execute_agent_query(
             user_prompt=body.prompt,
             postgres_client=user_db,
-            user_dbname=db_name,
+            user_dbname=_safe_db_name(email),
             chat_history=chat_history,
+            progress=progress,
+            user_id=user_id,
         )
     except Exception as e:
         user_db.close()
@@ -252,6 +312,25 @@ async def _prompt2query_handler( body: promptModel.PromptRequest, request: Reque
     user_db.close()
 
     typed_response = agent_res.anotherValid if agent_res.anotherValid else {"type": "text", "response": agent_res.message}
+    if isinstance(typed_response, dict) and typed_response.get("type") == "confirmation":
+        pending_sql = typed_response.pop("_pending_sql", None)
+        operation_data = typed_response.get("response", {})
+        token = secrets.token_urlsafe(32)
+        pending = {
+            "user_id": user_id,
+            "database": _safe_db_name(email),
+            "sql": pending_sql,
+            "action": operation_data.get("action"),
+            "table": operation_data.get("table"),
+            "column": operation_data.get("column"),
+        }
+        try:
+            if not pending_sql or not redis_client.storePendingOperation(token, pending):
+                raise RuntimeError("Could not save confirmation request")
+        except Exception:
+            return {"status": 503, "message": "Could not prepare the confirmation request", "data": {"type": "text", "response": "Please try your request again."}}
+        operation_data["token"] = token
+        operation_data["details"] = pending_sql
 
     mongo_db.appendChatMessage(
         user_id=user_id,
@@ -262,7 +341,7 @@ async def _prompt2query_handler( body: promptModel.PromptRequest, request: Reque
     mongo_db.appendChatMessage(
         user_id=user_id,
         role="assistant",
-        content=typed_response.get("response", "") if isinstance(typed_response.get("response"), str) else str(typed_response.get("response", "")),
+        content=typed_response.get("starter") or (typed_response.get("response", "") if isinstance(typed_response.get("response"), str) else str(typed_response.get("response", ""))),
         response_obj=typed_response
     )
 
@@ -292,6 +371,381 @@ async def prompt2query(body: promptModel.PromptRequest, request: Request, verifi
     Returns one of: {"type":"text",...} | {"type":"table",...} | {"type":"graph",...}
     """
     return await _prompt2query_handler(body=body, request=request, verifiedObj=verifiedObj)
+
+
+@server.post("/prompt2query/stream")
+@authentication_decorator(access_token)
+async def prompt2query_stream(body: promptModel.PromptRequest, request: Request, verifiedObj: dict):
+    loop = asyncio.get_running_loop()
+    events: asyncio.Queue[str] = asyncio.Queue()
+
+    def report(message: str):
+        loop.call_soon_threadsafe(events.put_nowait, message)
+
+    async def run_query():
+        return await asyncio.to_thread(
+            lambda: asyncio.run(_prompt2query_handler(body, request, verifiedObj, progress=report))
+        )
+
+    task = asyncio.create_task(run_query())
+
+    async def stream():
+        while not task.done() or not events.empty():
+            try:
+                message = await asyncio.wait_for(events.get(), timeout=0.2)
+                yield f"event: progress\ndata: {json.dumps(message)}\n\n"
+            except asyncio.TimeoutError:
+                continue
+        try:
+            result = task.result()
+            from fastapi.encoders import jsonable_encoder
+            yield f"event: result\ndata: {json.dumps(jsonable_encoder(result))}\n\n"
+        except Exception:
+            yield 'event: error\ndata: "The request could not be completed."\n\n'
+
+    return StreamingResponse(
+        stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@server.post("/summarize-result")
+@authentication_decorator(access_token)
+async def summarize_result(body: promptModel.DataSummaryRequest, request: Request, verifiedObj: dict):
+    data = body.data
+    if body.type == "table":
+        columns, rows = data.get("columns"), data.get("rows")
+        if not isinstance(columns, list) or len(columns) > 30 or not isinstance(rows, list) or len(rows) > 100:
+            return falseRes.ErrRes(status=400, message="Table summary is limited to 100 rows and 30 columns", anotherValid=None)
+        if any(not isinstance(row, list) or len(row) != len(columns) for row in rows):
+            return falseRes.ErrRes(status=400, message="Invalid table result", anotherValid=None)
+    else:
+        x_values, y_values = data.get("x"), data.get("y")
+        if not isinstance(x_values, list) or not isinstance(y_values, list) or len(x_values) != len(y_values) or len(x_values) > 500:
+            return falseRes.ErrRes(status=400, message="Invalid graph result", anotherValid=None)
+    try:
+        summary = llm_agent.summarize_data(body.starter, body.type, data)
+        return trueRes.SuccessRes(status=200, message="Result summarized", anotherValid={"summary": summary})
+    except ValueError as exc:
+        return falseRes.ErrRes(status=400, message=str(exc), anotherValid=None)
+    except Exception:
+        return falseRes.ErrRes(status=502, message="Could not summarize this result", anotherValid=None)
+
+
+def _allowed_tables_from_schema(schema_context: str) -> dict[str, set[str]]:
+    allowed: dict[str, set[str]] = {}
+    current_table = ""
+    for line in schema_context.splitlines():
+        if line.startswith("Table: "):
+            current_table = line.removeprefix("Table: ").strip().casefold()
+            allowed[current_table] = set()
+        elif current_table and line.startswith("  "):
+            allowed[current_table].add(line.strip().split()[0].casefold())
+    return allowed
+
+
+def _is_procedure_admin(token: str) -> bool:
+    return bool(procedure_admin_token) and secrets.compare_digest(token, procedure_admin_token)
+
+
+@server.post("/procedure-proposals")
+@authentication_decorator(access_token)
+async def draftProcedure(body: promptModel.ProcedureDraftRequest, request: Request, verifiedObj: dict):
+    """Draft a reusable read-only query; it is never executed before admin approval."""
+    user_id = str(verifiedObj.get("user_id"))
+    dbname = _safe_db_name(str(verifiedObj.get("email")))
+    try:
+        user_db = _open_user_db(str(verifiedObj.get("email")))
+    except Exception:
+        return {"status": 503, "message": "Could not open your database"}
+    try:
+        schema = llm_agent._get_schema_context(user_db, dbname, body.request)
+        plan = llm_agent._generate_plan(
+            f"Draft a reusable read-only query named '{body.name}' ({body.description}). Request: {body.request}",
+            schema,
+            "No conversation history. Return a single SELECT query only.",
+        )
+        sql, operation, _, _ = llm_agent._validate_sql(
+            plan["sql"], _allowed_tables_from_schema(schema)
+        )
+        if operation != "read":
+            return {"status": 400, "message": "Only read-only SELECT routines can be proposed"}
+        proposal_id = secrets.token_urlsafe(18)
+        mongo_db.addProcedureProposal({
+            "proposal_id": proposal_id,
+            "user_id": user_id,
+            "database": dbname,
+            "name": body.name,
+            "description": body.description,
+            "request": body.request,
+            "sql": sql,
+            "status": "pending",
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        })
+        return {
+            "status": 201,
+            "message": "Read-only routine draft saved for administrator review",
+            "data": {"proposal_id": proposal_id, "name": body.name, "sql": sql, "status": "pending"},
+        }
+    except ValueError as exc:
+        return {"status": 400, "message": str(exc)}
+    except Exception:
+        return {"status": 502, "message": "Could not prepare a safe routine draft"}
+    finally:
+        user_db.close()
+
+
+@server.get("/admin/procedure-proposals")
+async def listProcedureProposals(x_procedure_admin_token: str = Header(default="")):
+    if not _is_procedure_admin(x_procedure_admin_token):
+        raise HTTPException(status_code=401, detail="Administrator token is invalid")
+    return {"status": 200, "data": mongo_db.listProcedureProposals()}
+
+
+@server.post("/admin/procedure-proposals/{proposal_id}/approve")
+async def approveProcedureProposal(proposal_id: str, x_procedure_admin_token: str = Header(default="")):
+    if not _is_procedure_admin(x_procedure_admin_token):
+        raise HTTPException(status_code=401, detail="Administrator token is invalid")
+    proposal = mongo_db.getProcedureProposal(proposal_id)
+    if not proposal or proposal.get("status") != "pending":
+        raise HTTPException(status_code=404, detail="Pending routine proposal was not found")
+    try:
+        user_db = _open_user_database(proposal["database"])
+    except Exception:
+        raise HTTPException(status_code=503, detail="Could not open the proposal database")
+    try:
+        schema = llm_agent._get_schema_context(user_db, proposal["database"])
+        sql, operation, _, _ = llm_agent._validate_sql(
+            proposal["sql"], _allowed_tables_from_schema(schema)
+        )
+        if operation != "read" or sql != proposal["sql"]:
+            raise HTTPException(status_code=409, detail="The proposal changed or is no longer safe")
+    finally:
+        user_db.close()
+    try:
+        approved = mongo_db.approveProcedureProposal(proposal_id, "administrator")
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    if not approved:
+        raise HTTPException(status_code=409, detail="The proposal was already reviewed")
+    return {"status": 200, "message": "Read-only routine approved", "data": {"proposal_id": proposal_id}}
+
+
+@server.post("/admin/procedure-proposals/{proposal_id}/reject")
+async def rejectProcedureProposal(proposal_id: str, x_procedure_admin_token: str = Header(default="")):
+    if not _is_procedure_admin(x_procedure_admin_token):
+        raise HTTPException(status_code=401, detail="Administrator token is invalid")
+    if not mongo_db.rejectProcedureProposal(proposal_id, "administrator"):
+        raise HTTPException(status_code=404, detail="Pending routine proposal was not found")
+    return {"status": 200, "message": "Routine proposal rejected"}
+
+
+@server.post("/admin/procedures/{proposal_id}/revoke")
+async def revokeApprovedProcedure(proposal_id: str, x_procedure_admin_token: str = Header(default="")):
+    if not _is_procedure_admin(x_procedure_admin_token):
+        raise HTTPException(status_code=401, detail="Administrator token is invalid")
+    if not mongo_db.revokeApprovedProcedure(proposal_id, "administrator"):
+        raise HTTPException(status_code=404, detail="Approved routine was not found")
+    return {"status": 200, "message": "Approved routine revoked"}
+
+
+@server.get("/procedures")
+@authentication_decorator(access_token)
+async def listApprovedProcedures(request: Request, verifiedObj: dict):
+    return {"status": 200, "data": mongo_db.listApprovedProcedures(
+        str(verifiedObj.get("user_id")),
+        _safe_db_name(str(verifiedObj.get("email"))),
+    )}
+
+
+@server.post("/procedures/{proposal_id}/run")
+@authentication_decorator(access_token)
+async def runApprovedProcedure(proposal_id: str, request: Request, verifiedObj: dict):
+    user_id = str(verifiedObj.get("user_id"))
+    dbname = _safe_db_name(str(verifiedObj.get("email")))
+    procedure = mongo_db.getApprovedProcedure(proposal_id, user_id, dbname)
+    if not procedure:
+        raise HTTPException(status_code=404, detail="Approved routine was not found")
+    try:
+        user_db = _open_user_db(str(verifiedObj.get("email")))
+    except Exception:
+        return {"status": 503, "message": "Could not open your database"}
+    try:
+        schema = llm_agent._get_schema_context(user_db, dbname)
+        sql, operation, _, _ = llm_agent._validate_sql(
+            procedure["sql"], _allowed_tables_from_schema(schema)
+        )
+        if operation != "read":
+            return {"status": 403, "message": "Saved routine is no longer read-only"}
+        rows, columns = llm_agent._execute_and_get_columns(user_db, sql)
+        if isinstance(rows, falseRes.ErrRes):
+            return {"status": 400, "message": "Saved routine could not be executed"}
+        result = {
+            "type": "table",
+            "response": {"columns": columns, "rows": jsonable_encoder(rows)},
+            "starter": procedure["description"],
+        }
+        return {"status": 200, "message": "Saved routine executed", "data": result}
+    finally:
+        user_db.close()
+
+
+@server.post("/confirm-operation")
+@authentication_decorator(access_token)
+async def confirm_operation(body: promptModel.ConfirmOperationRequest, request: Request, verifiedObj: dict):
+    user_id = str(verifiedObj.get("user_id"))
+    dbname = _safe_db_name(str(verifiedObj.get("email")))
+    try:
+        pending = redis_client.consumePendingOperation(body.token)
+    except Exception:
+        return {"status": 503, "message": "Confirmation service is unavailable"}
+    if not pending:
+        return {"status": 410, "message": "This confirmation has expired or was already used"}
+    if pending.get("user_id") != user_id or pending.get("database") != dbname:
+        return {"status": 403, "message": "This confirmation does not belong to this account"}
+
+    user_db = None
+    admin_db = None
+    lock_acquired = False
+    snapshot_created = False
+    committed = False
+    version_id = str(uuid.uuid4())
+    try:
+        user_db = _open_user_db(str(verifiedObj.get("email")))
+        user_db.cursor.execute("SELECT pg_advisory_lock(hashtext(%s))", (dbname,))
+        lock_acquired = True
+        redis_client.invalidateSchemaContext(dbname)
+        schema_context = llm_agent._get_schema_context(user_db, dbname)
+        allowed_tables: dict[str, set[str]] = {}
+        current_table = ""
+        for line in schema_context.splitlines():
+            if line.startswith("Table: "):
+                current_table = line.removeprefix("Table: ").strip().casefold()
+                allowed_tables[current_table] = set()
+            elif current_table and line.startswith("  "):
+                allowed_tables[current_table].add(line.strip().split()[0].casefold())
+        sql, action, table, column = llm_agent._validate_sql(pending["sql"], allowed_tables)
+        if (action, table, column) != (pending.get("action"), pending.get("table"), pending.get("column")):
+            return {"status": 403, "message": "The operation changed and must be reviewed again"}
+
+        role_name, _ = _database_role(dbname)
+        admin_db = _open_admin_database(dbname)
+        admin_db.ensureDatabaseVersionLedger(role_name)
+        user_db.cursor.execute(
+            "SELECT version_id::text FROM qurate_internal.database_versions "
+            "ORDER BY created_at DESC, version_id DESC LIMIT 1"
+        )
+        parent_row = user_db.cursor.fetchone()
+        parent_version_id = parent_row[0] if parent_row else None
+        try:
+            snapshot = snapshot_store.create(dbname, version_id)
+            snapshot_created = True
+        except Exception:
+            return {"status": 503, "message": "Could not preserve the previous database version; no changes were made"}
+
+        execution_db = user_db
+        if action == "create_table":
+            execution_db = admin_db
+        with execution_db.connection.transaction():
+            execution_db.cursor.execute("SET LOCAL statement_timeout = '15s'")
+            execution_db.setAuditActor(user_id)
+            execution_db.cursor.execute(sql)
+            affected = execution_db.cursor.rowcount
+            if action == "create_table":
+                execution_db.transferPublicTableOwner(table, _database_role(dbname)[0])
+                execution_db.ensureAuditTriggers()
+            statement_hash = hashlib.sha256(sql.encode("utf-8")).hexdigest()
+            execution_db.recordOperationAudit(
+                user_id, action, table if not column else f"{table}.{column}", statement_hash
+            )
+            execution_db.recordDatabaseVersion(
+                version_id, parent_version_id, user_id, action, table,
+                statement_hash, snapshot,
+            )
+        committed = True
+        message = (
+            f"Deleted {affected} rows from '{table}'." if action in ("delete_rows", "delete_all_rows") else
+            f"Added {affected} rows to '{table}'." if action == "insert_rows" else
+            f"Updated {affected} rows in '{table}'." if action == "update_rows" else
+            f"Created table '{table}'." if action == "create_table" else
+            f"Dropped column '{column}' from table '{table}'." if action == "drop_column" else
+            f"Dropped table '{table}'."
+        )
+        if action in ("create_table", "drop_column", "drop_table"):
+            redis_client.invalidateSchemaContext(dbname)
+        mongo_db.appendChatMessage(
+            user_id=user_id, role="assistant", content=message,
+            response_obj={"type": "text", "response": message}
+        )
+        return {"status": 200, "message": "Operation confirmed", "data": {"type": "text", "response": message}}
+    except ValueError as exc:
+        return {"status": 403, "message": f"The operation failed deterministic validation: {str(exc)[:180]}"}
+    except Exception:
+        return {"status": 400, "message": "The operation could not be completed. Please review the table and try again."}
+    finally:
+        if snapshot_created and not committed:
+            try:
+                snapshot_store.delete(dbname, version_id)
+            except Exception:
+                pass
+        if user_db and lock_acquired:
+            try:
+                user_db.cursor.execute("SELECT pg_advisory_unlock(hashtext(%s))", (dbname,))
+            except Exception:
+                pass
+        if admin_db:
+            admin_db.close()
+        if user_db:
+            user_db.close()
+
+
+@server.get("/database-audit")
+@authentication_decorator(access_token)
+async def getDatabaseAudit(request: Request, verifiedObj: dict):
+    """Return the authenticated user's recent database change audit entries."""
+    dbname = _safe_db_name(str(verifiedObj.get("email")))
+    admin_db = None
+    try:
+        admin_db = _open_admin_database(dbname)
+        admin_db.ensureDatabaseVersionLedger(_database_role(dbname)[0])
+        user_db = _open_user_db(str(verifiedObj.get("email")))
+    except Exception:
+        if admin_db:
+            admin_db.close()
+        return {"status": 503, "message": "Could not open your database audit log"}
+    try:
+        with user_db.connection.transaction():
+            user_db.cursor.execute("SET TRANSACTION READ ONLY")
+            user_db.cursor.execute("SET LOCAL statement_timeout = '5s'")
+            user_db.cursor.execute(
+                "SELECT id, created_at, actor_user_id, table_name, operation, old_row, new_row "
+                "FROM qurate_internal.row_audit ORDER BY id DESC LIMIT 100"
+            )
+            row_columns = [column.name for column in user_db.cursor.description]
+            row_changes = [dict(zip(row_columns, row)) for row in user_db.cursor.fetchall()]
+            user_db.cursor.execute(
+                "SELECT id, created_at, actor_user_id, operation, target_name, statement_sha256 "
+                "FROM qurate_internal.operation_audit ORDER BY id DESC LIMIT 100"
+            )
+            operation_columns = [column.name for column in user_db.cursor.description]
+            operations = [dict(zip(operation_columns, row)) for row in user_db.cursor.fetchall()]
+            user_db.cursor.execute(
+                "SELECT version_id::text, parent_version_id::text, created_at, actor_user_id, "
+                "operation, target_name, statement_sha256, snapshot_sha256, snapshot_bytes "
+                "FROM qurate_internal.database_versions ORDER BY created_at DESC LIMIT 100"
+            )
+            version_columns = [column.name for column in user_db.cursor.description]
+            versions = [dict(zip(version_columns, row)) for row in user_db.cursor.fetchall()]
+        return {"status": 200, "data": {
+            "row_changes": row_changes, "operations": operations, "versions": versions,
+        }}
+    except Exception:
+        return {"status": 500, "message": "Could not read the database audit log"}
+    finally:
+        user_db.close()
+        if admin_db:
+            admin_db.close()
 
 
 @server.get("/chat-history")
@@ -394,24 +848,81 @@ async def upload_excel(request: Request, verifiedObj: dict, file: UploadFile = F
             anotherValid=None
         )
 
+    admin_db = None
+    lock_acquired = False
+    snapshot_created = False
+    committed = False
+    version_id = str(uuid.uuid4())
+    snapshot = None
     try:
-        user_db.cursor.execute(create_sql)  # type: ignore[arg-type]
+        dbname = _safe_db_name(email)
+        user_id = str(verifiedObj.get("user_id"))
+        role_name, _ = _database_role(dbname)
+        user_db.cursor.execute("SELECT pg_advisory_lock(hashtext(%s))", (dbname,))
+        lock_acquired = True
+        admin_db = _open_admin_database(dbname)
+        admin_db.ensureDatabaseVersionLedger(role_name)
+        user_db.cursor.execute(
+            "SELECT version_id::text FROM qurate_internal.database_versions "
+            "ORDER BY created_at DESC, version_id DESC LIMIT 1"
+        )
+        parent_row = user_db.cursor.fetchone()
+        parent_version_id = parent_row[0] if parent_row else None
 
-        if len(columns) > 0 and len(df) > 0:
-            placeholders = ", ".join(["%s"] * len(columns))
-            insert_sql = f'INSERT INTO "{table_name}" ({", ".join(f"{c}" for c in columns)}) VALUES ({placeholders})'
-            for _, row in df.iterrows():
-                values = [None if pd.isna(v) else v for v in row.tolist()]
-                user_db.cursor.execute(insert_sql, values)  # type: ignore[arg-type]
+        placeholders = ", ".join(["%s"] * len(columns))
+        insert_sql = f'INSERT INTO "{table_name}" ({", ".join(columns)}) VALUES ({placeholders})'
+        statement_hash = hashlib.sha256((create_sql + insert_sql).encode("utf-8")).hexdigest()
+        try:
+            snapshot = snapshot_store.create(dbname, version_id)
+            snapshot_created = True
+        except Exception:
+            return falseRes.ErrRes(
+                status=503,
+                message="Could not preserve the previous database version; no changes were made",
+                anotherValid=None,
+            )
 
-        user_db.close()
+        with admin_db.connection.transaction():
+            admin_db.cursor.execute("SET LOCAL statement_timeout = '60s'")
+            admin_db.setAuditActor(user_id)
+            admin_db.cursor.execute(create_sql)  # type: ignore[arg-type]
+            admin_db.transferPublicTableOwner(table_name, role_name)
+            admin_db.ensureAuditTriggers()
+            if len(df) > 0:
+                values = [
+                    tuple(None if pd.isna(value) else value for value in row)
+                    for row in df.itertuples(index=False, name=None)
+                ]
+                admin_db.cursor.executemany(insert_sql, values)
+            admin_db.recordOperationAudit(user_id, "import_table", table_name, statement_hash)
+            admin_db.recordDatabaseVersion(
+                version_id, parent_version_id, user_id, "import_table", table_name,
+                statement_hash, snapshot,
+            )
+        committed = True
+        redis_client.invalidateSchemaContext(dbname)
     except Exception as e:
-        user_db.close()
         return falseRes.ErrRes(
             status=520,
-            message=f"Error creating table: {str(e)}",
+            message=f"Error creating table: {str(e)[:180]}",
             anotherValid=None
         )
+    finally:
+        if snapshot_created and not committed:
+            try:
+                snapshot_store.delete(_safe_db_name(email), version_id)
+            except Exception:
+                pass
+        if lock_acquired:
+            try:
+                user_db.cursor.execute(
+                    "SELECT pg_advisory_unlock(hashtext(%s))", (_safe_db_name(email),)
+                )
+            except Exception:
+                pass
+        if admin_db:
+            admin_db.close()
+        user_db.close()
 
     return trueRes.SuccessRes(
         status=201,

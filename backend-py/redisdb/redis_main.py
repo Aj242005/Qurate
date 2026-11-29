@@ -1,12 +1,38 @@
 import redis
 import os
 import time
+import json
 from models import userModel, falseRes, trueRes
 
 class RedisBasic:
     def __init__(self, host=None):
         host = host or os.getenv("REDIS_HOST", "localhost")
-        self.redisClient = redis.Redis(host=host, decode_responses=True)
+        port = int(os.getenv("REDIS_PORT", "6379"))
+        self.redisClient = redis.Redis(host=host, port=port, decode_responses=True)
+
+    def getSchemaContext(self, dbname: str) -> str | None:
+        return self.redisClient.get(f"schema:{dbname}")
+
+    def setSchemaContext(self, dbname: str, context: str, ttl: int = 300) -> None:
+        self.redisClient.set(f"schema:{dbname}", context, ex=ttl)
+
+    def invalidateSchemaContext(self, dbname: str) -> None:
+        self.redisClient.delete(f"schema:{dbname}")
+
+    def isDatabaseRoleReady(self, dbname: str) -> bool:
+        return self.redisClient.exists(f"db-role-ready:{dbname}") > 0
+
+    def markDatabaseRoleReady(self, dbname: str, ttl: int = 300) -> None:
+        self.redisClient.set(f"db-role-ready:{dbname}", "1", ex=ttl)
+
+    def storePendingOperation(self, token: str, operation: dict) -> bool:
+        return bool(self.redisClient.set(
+            f"pending-operation:{token}", json.dumps(operation), ex=300, nx=True
+        ))
+
+    def consumePendingOperation(self, token: str) -> dict | None:
+        value = self.redisClient.getdel(f"pending-operation:{token}")
+        return json.loads(value) if value else None
     
     def addRefreshTokenToRedis(self, refreshToken: str, email: str) -> falseRes.ErrRes | trueRes.SuccessRes:
         try:

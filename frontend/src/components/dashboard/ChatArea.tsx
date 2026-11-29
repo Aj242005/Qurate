@@ -6,10 +6,11 @@ import type { RootState } from '@/store/store';
 import TextMessage from './TextMessage';
 import TableMessage from './TableMessage';
 import GraphMessage from './GraphMessage';
+import ConfirmationMessage from './ConfirmationMessage';
 import LoadingShimmer from '@/components/ui/LoadingShimmer';
 
 export default function ChatArea() {
-  const { messages, isLoading } = useSelector((s: RootState) => s.chat);
+  const { messages, isLoading, progress } = useSelector((s: RootState) => s.chat);
   const user = useSelector((s: RootState) => s.auth.user);
   const bottomRef = useRef<HTMLDivElement>(null);
 
@@ -75,6 +76,7 @@ export default function ChatArea() {
                 <TableMessage
                   key={msg.id}
                   data={msg.response as { columns: string[]; rows: (string | number | null)[][] }}
+                  starter={msg.content}
                 />
               );
             case 'graph':
@@ -82,8 +84,11 @@ export default function ChatArea() {
                 <GraphMessage
                   key={msg.id}
                   data={msg.response as { x: (string | number)[]; y: number[]; x_label?: string; y_label?: string }}
+                  starter={msg.content}
                 />
               );
+            case 'confirmation':
+              return <ConfirmationMessage key={msg.id} data={msg.response as { action: string; table: string; column?: string | null; message: string; details: string; token: string }} />;
             default:
               return (
                 <TextMessage
@@ -103,6 +108,7 @@ export default function ChatArea() {
             className="flex justify-start"
           >
             <div className="glass max-w-[80%] rounded-2xl rounded-tl-md px-4 py-4">
+              <p className="mb-3 text-xs text-[var(--muted-foreground)]">{progress || 'Working on your request…'}</p>
               <LoadingShimmer lines={3} />
             </div>
           </motion.div>

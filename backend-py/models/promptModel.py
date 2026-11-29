@@ -6,6 +6,22 @@ class PromptRequest(BaseModel):
     prompt: Annotated[str, Field(description="Natural language query from the user", min_length=1)]
 
 
+class DataSummaryRequest(BaseModel):
+    type: Literal["table", "graph"]
+    starter: Annotated[str, Field(max_length=300)] = ""
+    data: dict[str, Any]
+
+
+class ConfirmOperationRequest(BaseModel):
+    token: Annotated[str, Field(min_length=32, max_length=128)]
+
+
+class ProcedureDraftRequest(BaseModel):
+    name: Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]{2,62}$")]
+    description: Annotated[str, Field(min_length=5, max_length=500)]
+    request: Annotated[str, Field(min_length=5, max_length=2000)]
+
+
 # ── The three output shapes ──────────────────────────────────────────────────
 
 class TextResponse(BaseModel):

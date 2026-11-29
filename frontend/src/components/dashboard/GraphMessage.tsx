@@ -1,4 +1,7 @@
-import { motion } from 'motion/react';
+import { useState } from 'react';
+import { motion, useReducedMotion } from 'motion/react';
+import { Sparkles } from 'lucide-react';
+import { apiSummarizeResult } from '@/lib/api';
 import {
   ResponsiveContainer, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip,
 } from 'recharts';
@@ -10,7 +13,22 @@ interface GraphData {
   y_label?: string;
 }
 
-export default function GraphMessage({ data }: { data: GraphData }) {
+export default function GraphMessage({ data, starter }: { data: GraphData; starter?: string }) {
+  const [summary, setSummary] = useState('');
+  const [summarizing, setSummarizing] = useState(false);
+  const reduceMotion = useReducedMotion();
+  const summarize = async () => {
+    if (summarizing) return;
+    setSummarizing(true);
+    try {
+      const result = await apiSummarizeResult('graph', starter || '', data);
+      setSummary(result.data.anotherValid?.summary || 'I could not summarize this graph. Please try again.');
+    } catch {
+      setSummary('I could not summarize this graph. Please try again.');
+    } finally {
+      setSummarizing(false);
+    }
+  };
   // Defensive: if data is missing or malformed, render as text
   if (!data || !Array.isArray(data.x) || !Array.isArray(data.y)) {
     return (
@@ -28,9 +46,9 @@ export default function GraphMessage({ data }: { data: GraphData }) {
 
   return (
     <motion.div
-      initial={{ opacity: 0, y: 10 }}
-      animate={{ opacity: 1, y: 0 }}
-      transition={{ duration: 0.22, ease: 'easeOut' }}
+      initial={reduceMotion ? false : { opacity: 0.6, clipPath: 'inset(0 0 100% 0 round 16px)' }}
+      animate={reduceMotion ? { opacity: 1 } : { opacity: 1, clipPath: 'inset(0 0 0% 0 round 16px)' }}
+      transition={{ duration: reduceMotion ? 0.15 : 0.35, ease: 'easeOut' }}
       className="flex justify-start"
     >
       <div className="max-w-[94%] rounded-2xl rounded-tl-md border border-[var(--border)] bg-[var(--card)] p-4">
@@ -38,13 +56,18 @@ export default function GraphMessage({ data }: { data: GraphData }) {
           <span className="text-xs font-semibold text-[var(--primary)]">Graph result</span>
           <span className="text-xs text-[var(--muted-foreground)]">{data.x.length} points</span>
         </div>
+        {starter && <p className="mb-3 text-sm text-[var(--muted-foreground)]">{starter}</p>}
+        <button onClick={summarize} disabled={summarizing} className="focus-ring mb-3 inline-flex min-h-11 items-center gap-2 rounded-lg px-2 text-sm font-medium text-[var(--primary)] disabled:cursor-wait disabled:opacity-50" aria-label="Summarize this graph">
+          <Sparkles size={14} /> {summarizing ? 'Summarizing…' : 'Summarize this graph'}
+        </button>
+        {summary && <p className="mb-3 rounded-xl bg-[var(--accent)]/50 p-3 text-sm" aria-live="polite">{summary}</p>}
         {(data.x_label || data.y_label) && (
           <div className="mb-2 flex gap-4 text-xs text-[var(--muted-foreground)]">
             {data.x_label && <span>X: {data.x_label}</span>}
             {data.y_label && <span>Y: {data.y_label}</span>}
           </div>
         )}
-        <div className="h-64 w-full min-w-[300px]">
+        <div className="h-64 w-full min-w-0" role="img" aria-label={`Graph of ${data.y_label || 'values'} by ${data.x_label || 'category'}`}>
           <ResponsiveContainer width="100%" height="100%">
             <BarChart data={chartData}>
               <defs>

@@ -29,6 +29,7 @@ export default function ChatInput({ onUploadExcel }: ChatInputProps) {
   const [input, setInput] = useState('');
   const [isRecording, setIsRecording] = useState(false);
   const [showLangPicker, setShowLangPicker] = useState(false);
+  const [voiceError, setVoiceError] = useState('');
   const recognitionRef = useRef<SpeechRecognition | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const dispatch = useDispatch<AppDispatch>();
@@ -41,6 +42,8 @@ export default function ChatInput({ onUploadExcel }: ChatInputProps) {
       textareaRef.current.style.height = `${Math.min(textareaRef.current.scrollHeight, 150)}px`;
     }
   }, [input]);
+
+  useEffect(() => () => recognitionRef.current?.abort(), []);
 
   const handleSend = useCallback(() => {
     const trimmed = input.trim();
@@ -63,12 +66,13 @@ export default function ChatInput({ onUploadExcel }: ChatInputProps) {
       return;
     }
 
-    const SpeechRecognition = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+    const SpeechRecognition = window.SpeechRecognition ?? window.webkitSpeechRecognition;
     if (!SpeechRecognition) {
-      alert('Speech recognition is not supported in this browser.');
+      setVoiceError('Voice input is not supported in this browser. You can still type your question.');
       return;
     }
 
+    setVoiceError('');
     const recognition = new SpeechRecognition();
     recognition.lang = voiceLanguage;
     recognition.interimResults = true;
@@ -82,8 +86,12 @@ export default function ChatInput({ onUploadExcel }: ChatInputProps) {
       setInput(transcript);
     };
 
-    recognition.onerror = () => {
+    recognition.onerror = (event) => {
       setIsRecording(false);
+      const errorCode = (event as Event & { error?: string }).error;
+      setVoiceError(errorCode === 'not-allowed'
+        ? 'Allow microphone access in your browser to use voice input.'
+        : 'Voice input stopped. Please try again or type your question.');
     };
 
     recognition.onend = () => {
@@ -132,7 +140,7 @@ export default function ChatInput({ onUploadExcel }: ChatInputProps) {
         <div className="flex items-center gap-1 pb-1">
           <button
             onClick={onUploadExcel}
-            className="focus-ring flex h-10 w-10 items-center justify-center rounded-xl text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
+            className="focus-ring flex h-11 w-11 items-center justify-center rounded-xl text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
             title="Upload Excel file"
             aria-label="Upload Excel or CSV file"
           >
@@ -141,7 +149,7 @@ export default function ChatInput({ onUploadExcel }: ChatInputProps) {
 
           <button
             onClick={() => setShowLangPicker(!showLangPicker)}
-            className="focus-ring flex h-10 w-10 items-center justify-center rounded-xl text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
+            className="focus-ring flex h-11 w-11 items-center justify-center rounded-xl text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
             title="Select voice language"
             aria-label="Select voice language"
             aria-expanded={showLangPicker}
@@ -151,13 +159,14 @@ export default function ChatInput({ onUploadExcel }: ChatInputProps) {
 
           <button
             onClick={toggleRecording}
-            className={`focus-ring relative flex h-10 w-10 items-center justify-center rounded-xl transition-colors ${
+            className={`focus-ring relative flex h-11 w-11 items-center justify-center rounded-xl transition-colors ${
               isRecording
                 ? 'pulse-mic bg-red-500/20 text-red-500'
                 : 'text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[var(--foreground)]'
             }`}
             title={isRecording ? 'Stop recording' : 'Start voice input'}
             aria-label={isRecording ? 'Stop voice input' : 'Start voice input'}
+            aria-pressed={isRecording}
           >
             {isRecording ? <MicOff size={18} /> : <Mic size={18} />}
           </button>
@@ -192,6 +201,11 @@ export default function ChatInput({ onUploadExcel }: ChatInputProps) {
         >
           Recording in {currentLanguage}...
         </motion.div>
+      )}
+      {voiceError && (
+        <p className="mt-2 text-center text-xs text-[var(--destructive)]" role="status">
+          {voiceError}
+        </p>
       )}
     </div>
   );

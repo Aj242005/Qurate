@@ -1,9 +1,9 @@
 import { useState } from 'react';
-import { motion } from 'motion/react';
+import { motion, useReducedMotion } from 'motion/react';
 import { useNavigate, NavLink } from 'react-router';
 import { useDispatch, useSelector } from 'react-redux';
 import { Mail, Lock, User, Phone, Eye, EyeOff, Loader2 } from 'lucide-react';
-import { signUpUser, clearError, loginUser } from '@/store/authSlice';
+import { signUpUser, clearError, loginUser, setAuthError } from '@/store/authSlice';
 import type { RootState, AppDispatch } from '@/store/store';
 import GradientButton from '@/components/ui/GradientButton';
 import ThemeToggle from '@/components/ui/ThemeToggle';
@@ -20,10 +20,12 @@ export default function SignUp() {
   const [showPassword, setShowPassword] = useState(false);
   const dispatch = useDispatch<AppDispatch>();
   const navigate = useNavigate();
+  const reduceMotion = useReducedMotion();
   const { loading, error } = useSelector((state: RootState) => state.auth);
 
-  const update = (field: string, value: string) => {
+  const update = (field: keyof typeof form, value: string) => {
     setForm((prev) => ({ ...prev, [field]: value }));
+    if (error) dispatch(clearError());
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -32,19 +34,22 @@ export default function SignUp() {
     const result = await dispatch(
       signUpUser({
         ...form,
+        email: form.email.trim(),
         phone_number: parseInt(form.phone_number, 10),
       })
     );
     if (signUpUser.fulfilled.match(result)) {
-      const loginResult = await dispatch(loginUser({ email: form.email, password: form.password }));
+      const loginResult = await dispatch(loginUser({ email: form.email.trim(), password: form.password }));
       if (loginUser.fulfilled.match(loginResult)) {
         navigate('/dashboard');
+      } else {
+        dispatch(setAuthError('Your account was created, but sign in could not finish. Please sign in with your new account.'));
       }
     }
   };
 
   const inputClass =
-    'focus-ring w-full rounded-xl border border-[var(--border)] bg-[var(--card)] py-3 text-sm text-[var(--foreground)] placeholder:text-[var(--muted-foreground)] outline-none transition-colors focus:border-[var(--primary)]';
+    'focus-ring w-full rounded-xl border border-[var(--border)] bg-[var(--card)] py-3 text-base text-[var(--foreground)] placeholder:text-[var(--muted-foreground)] outline-none transition-colors focus:border-[var(--primary)]';
 
   return (
     <div className="relative flex min-h-screen items-center justify-center bg-[var(--background)] bg-gradient-mesh px-6 py-24">
@@ -57,9 +62,9 @@ export default function SignUp() {
       </div>
 
       <motion.div
-        initial={{ opacity: 0, y: 24, scale: 0.98 }}
+        initial={{ opacity: 0, y: reduceMotion ? 0 : 24, scale: reduceMotion ? 1 : 0.98 }}
         animate={{ opacity: 1, y: 0, scale: 1 }}
-        transition={{ duration: 0.45, ease: 'easeOut' }}
+        transition={{ duration: reduceMotion ? 0.16 : 0.35, ease: 'easeOut' }}
         className="product-shadow w-full max-w-lg rounded-3xl border border-[var(--border)] bg-[var(--card)] p-8"
       >
         <div className="mb-8 text-center">
@@ -73,8 +78,9 @@ export default function SignUp() {
           <motion.div
             initial={{ opacity: 0, y: -10 }}
             animate={{ opacity: 1, y: 0 }}
-            className="mb-4 rounded-xl border border-red-500/20 bg-red-500/10 px-4 py-3 text-sm text-red-500"
+            className="mb-4 rounded-xl border border-[var(--destructive)]/30 bg-[var(--destructive)]/10 px-4 py-3 text-sm text-[var(--destructive)]"
             role="alert"
+            aria-live="assertive"
           >
             {error}
           </motion.div>
@@ -92,6 +98,7 @@ export default function SignUp() {
                 onChange={(e) => update('name', e.target.value)}
                 required
                 maxLength={50}
+                autoComplete="name"
                 placeholder="Aarav Mehta"
                 className={`${inputClass} pl-10 pr-4`}
               />
@@ -108,6 +115,8 @@ export default function SignUp() {
                 value={form.email}
                 onChange={(e) => update('email', e.target.value)}
                 required
+                maxLength={254}
+                autoComplete="email"
                 placeholder="you@example.com"
                 className={`${inputClass} pl-10 pr-4`}
               />
@@ -125,6 +134,9 @@ export default function SignUp() {
                   value={form.phone_number}
                   onChange={(e) => update('phone_number', e.target.value.replace(/\D/g, ''))}
                   required
+                  inputMode="numeric"
+                  pattern="[0-9]{10}"
+                  title="Enter a 10-digit phone number."
                   placeholder="9876543210"
                   maxLength={10}
                   className={`${inputClass} pl-10 pr-4`}
@@ -154,6 +166,7 @@ export default function SignUp() {
               <input
                 id="signup-password"
                 type={showPassword ? 'text' : 'password'}
+                autoComplete="new-password"
                 value={form.password}
                 onChange={(e) => update('password', e.target.value)}
                 required
@@ -164,8 +177,9 @@ export default function SignUp() {
               <button
                 type="button"
                 onClick={() => setShowPassword(!showPassword)}
-                className="focus-ring absolute right-2 top-1/2 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-lg text-[var(--muted-foreground)] hover:text-[var(--foreground)]"
+                className="focus-ring absolute right-1 top-1/2 flex h-11 w-11 -translate-y-1/2 items-center justify-center rounded-lg text-[var(--muted-foreground)] hover:text-[var(--foreground)]"
                 aria-label={showPassword ? 'Hide password' : 'Show password'}
+                aria-pressed={showPassword}
               >
                 {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
               </button>

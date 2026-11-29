@@ -5,7 +5,7 @@ export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
   content: string;
-  type: 'text' | 'table' | 'graph';
+  type: 'text' | 'table' | 'graph' | 'confirmation';
   response: unknown;
   timestamp: string;
 }
@@ -13,12 +13,14 @@ export interface ChatMessage {
 interface ChatState {
   messages: ChatMessage[];
   isLoading: boolean;
+  progress: string;
   error: string | null;
 }
 
 const initialState: ChatState = {
   messages: [],
   isLoading: false,
+  progress: '',
   error: null,
 };
 
@@ -63,7 +65,7 @@ function tryParseJSON(str: string): Record<string, unknown> | null {
  * This function normalizes all those cases and returns:
  *   { type, payload } where payload is the final unwrapped value.
  */
-function resolveTypedResponse(raw: unknown): { type: 'text' | 'table' | 'graph'; payload: unknown } {
+function resolveTypedResponse(raw: unknown): { type: 'text' | 'table' | 'graph' | 'confirmation'; payload: unknown } {
   if (!isRecord(raw)) {
     // If raw is a string, try to parse it as JSON (backend sometimes stringifies the whole thing)
     if (typeof raw === 'string') {
@@ -119,14 +121,14 @@ function resolveTypedResponse(raw: unknown): { type: 'text' | 'table' | 'graph';
 function detectType(
   payload: unknown,
   declaredType: unknown
-): 'text' | 'table' | 'graph' {
+): 'text' | 'table' | 'graph' | 'confirmation' {
   if (isRecord(payload)) {
     if ('columns' in payload && 'rows' in payload) return 'table';
     if ('x' in payload && 'y' in payload) return 'graph';
   }
 
-  if (declaredType === 'table' || declaredType === 'graph' || declaredType === 'text') {
-    return declaredType as 'text' | 'table' | 'graph';
+  if (declaredType === 'table' || declaredType === 'graph' || declaredType === 'text' || declaredType === 'confirmation') {
+    return declaredType as 'text' | 'table' | 'graph' | 'confirmation';
   }
 
   return 'text';
@@ -228,7 +230,7 @@ export const sendPrompt = createAsyncThunk(
     dispatch(addMessage(userMsg));
 
     try {
-      const res = await apiPrompt(prompt);
+      const res = await apiPrompt(prompt, (message) => dispatch(setProgress(message)));
 
       // Handle auth failures returned as HTTP 200 with error status in body
       if (res.data.status === 404 || res.data.status === 401 || res.data.status === 410) {
@@ -239,10 +241,13 @@ export const sendPrompt = createAsyncThunk(
 
       if (res.data && res.data.data) {
         const { type, payload } = resolveTypedResponse(res.data.data);
+        const starter = isRecord(res.data.data) && typeof res.data.data.starter === 'string'
+          ? res.data.data.starter
+          : typeof payload === 'string' ? payload : `${type} result`;
         const assistantMsg: ChatMessage = {
           id: nextId(),
           role: 'assistant',
-          content: typeof payload === 'string' ? payload : stringify(payload),
+          content: starter,
           type,
           response: payload,
           timestamp: new Date().toISOString(),
@@ -250,8 +255,8 @@ export const sendPrompt = createAsyncThunk(
         return assistantMsg;
       }
       return rejectWithValue(res.data?.message || 'Failed to get response');
-    } catch {
-      return rejectWithValue('Network error');
+    } catch (error) {
+      return rejectWithValue(error instanceof Error ? error.message : 'Could not reach Qurate. Please try again.');
     }
   }
 );
@@ -298,21 +303,27 @@ const chatSlice = createSlice({
     clearMessages(state) {
       state.messages = [];
     },
+    setProgress(state, action: PayloadAction<string>) {
+      state.progress = action.payload;
+    },
   },
   extraReducers: (builder) => {
     builder
       .addCase(sendPrompt.pending, (state) => {
         state.isLoading = true;
+        state.progress = 'Starting your request…';
         state.error = null;
       })
       .addCase(sendPrompt.fulfilled, (state, action) => {
         state.isLoading = false;
+        state.progress = '';
         if (action.payload) {
           state.messages.push(action.payload);
         }
       })
       .addCase(sendPrompt.rejected, (state, action) => {
         state.isLoading = false;
+        state.progress = '';
         state.error = action.payload as string;
         // Show the error as a chat message so the user sees feedback
         state.messages.push({
@@ -333,5 +344,5 @@ const chatSlice = createSlice({
   },
 });
 
-export const { addMessage, clearMessages } = chatSlice.actions;
+export const { addMessage, clearMessages, setProgress } = chatSlice.actions;
 export default chatSlice.reducer;

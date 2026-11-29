@@ -14,9 +14,41 @@ interface AuthState {
   error: string | null;
 }
 
+type AuthResponse = {
+  status?: number;
+  message?: string;
+  anotherValid?: unknown;
+};
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+function readStoredUser(): AuthUser | null {
+  try {
+    const value: unknown = JSON.parse(localStorage.getItem('qurate_user') || 'null');
+    if (!isRecord(value) || typeof value.email !== 'string') return null;
+    return {
+      name: typeof value.name === 'string' ? value.name : '',
+      email: value.email,
+      user_id: typeof value.user_id === 'string' ? value.user_id : '',
+    };
+  } catch {
+    localStorage.removeItem('qurate_user');
+    return null;
+  }
+}
+
+function messageFor(data: AuthResponse, fallback: string) {
+  if (data.status === 401) return 'The email or password is incorrect.';
+  if (data.status === 409) return 'An account already exists with that email or phone number.';
+  if (data.status === 422) return 'Please check the information and try again.';
+  return data.message || fallback;
+}
+
 const initialState: AuthState = {
-  user: JSON.parse(localStorage.getItem('qurate_user') || 'null'),
-  isAuthenticated: !!localStorage.getItem('accessToken'),
+  user: readStoredUser(),
+  isAuthenticated: Boolean(localStorage.getItem('accessToken') && localStorage.getItem('refreshToken')),
   loading: false,
   error: null,
 };
@@ -26,24 +58,20 @@ export const loginUser = createAsyncThunk(
   async (payload: LoginPayload, { rejectWithValue }) => {
     try {
       const res = await apiLogin(payload);
-      if (res.status === 200 || res.data.status === 200) {
-        let user = { name: '', email: payload.email, user_id: '' };
-        const data = res.data;
-        if (data && data.anotherValid && typeof data.anotherValid === 'object') {
-          const body = data.anotherValid as Record<string, any>;
-          if (body.user && typeof body.user === 'object') {
-            user = {
-              name: body.user.name || '',
-              email: body.user.email || payload.email,
-              user_id: body.user.user_id || ''
-            };
-          }
-        }
-        return { user };
+      const data = res.data as AuthResponse;
+      if (res.ok && data.status === 200 && isRecord(data.anotherValid) && isRecord(data.anotherValid.user)) {
+        const user = data.anotherValid.user;
+        return {
+          user: {
+            name: typeof user.name === 'string' ? user.name : '',
+            email: typeof user.email === 'string' ? user.email : payload.email,
+            user_id: typeof user.user_id === 'string' ? user.user_id : '',
+          },
+        };
       }
-      return rejectWithValue(res.data.message || 'Login failed');
+      return rejectWithValue(messageFor(data, 'Sign in could not be completed. Please try again.'));
     } catch {
-      return rejectWithValue('Network error');
+      return rejectWithValue('Could not reach Qurate. Check your connection and try again.');
     }
   }
 );
@@ -53,12 +81,13 @@ export const signUpUser = createAsyncThunk(
   async (payload: SignUpPayload, { rejectWithValue }) => {
     try {
       const res = await apiSignUp(payload);
-      if (res.data.status === 201 || res.data.status === 200) {
+      const data = res.data as AuthResponse;
+      if (res.ok && (data.status === 201 || data.status === 200)) {
         return { name: payload.name, email: payload.email };
       }
-      return rejectWithValue(res.data.message || 'Sign up failed');
+      return rejectWithValue(messageFor(data, 'Your account could not be created. Please try again.'));
     } catch {
-      return rejectWithValue('Network error');
+      return rejectWithValue('Could not reach Qurate. Check your connection and try again.');
     }
   }
 );
@@ -82,6 +111,10 @@ const authSlice = createSlice({
     clearError(state) {
       state.error = null;
     },
+    setAuthError(state, action: PayloadAction<string>) {
+      state.loading = false;
+      state.error = action.payload;
+    },
   },
   extraReducers: (builder) => {
     builder
@@ -97,22 +130,22 @@ const authSlice = createSlice({
       })
       .addCase(loginUser.rejected, (state, action) => {
         state.loading = false;
-        state.error = action.payload as string;
+        state.error = typeof action.payload === 'string' ? action.payload : action.error.message || 'Sign in failed.';
       })
       .addCase(signUpUser.pending, (state) => {
         state.loading = true;
         state.error = null;
       })
-      .addCase(signUpUser.fulfilled, (state, action) => {
+      .addCase(signUpUser.fulfilled, (state) => {
         state.loading = false;
-        state.user = { name: action.payload.name, email: action.payload.email, user_id: '' };
+        state.error = null;
       })
       .addCase(signUpUser.rejected, (state, action) => {
         state.loading = false;
-        state.error = action.payload as string;
+        state.error = typeof action.payload === 'string' ? action.payload : action.error.message || 'Sign up failed.';
       });
   },
 });
 
-export const { logout, setUser, clearError } = authSlice.actions;
+export const { logout, setUser, clearError, setAuthError } = authSlice.actions;
 export default authSlice.reducer;

@@ -9,6 +9,7 @@ cryptography
 numpy 
 pandas 
 requests
+sqlglot
 bcrypt
 pymongo
 datetime
@@ -17,9 +18,5 @@ jwt
 python-jose
 psycopg[binary]
 psycopg2-binary
-langchain
-langchain_google_genai
-langchain_huggingface
-langgraph
 openpyxl
 python-multipart

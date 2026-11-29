@@ -1,9 +1,12 @@
-import { motion } from 'motion/react';
+import { motion, useReducedMotion } from 'motion/react';
 import type { HTMLMotionProps } from 'motion/react';
 import type { ReactNode } from 'react';
 import { cn } from '@/lib/utils';
 
-interface GradientButtonProps extends Omit<HTMLMotionProps<'button'>, 'ref'> {
+interface GradientButtonProps extends Omit<
+  HTMLMotionProps<'button'>,
+  'ref' | 'onDrag' | 'onDragStart' | 'onDragEnd' | 'onDragEnter' | 'onDragLeave' | 'onDragOver' | 'onDrop'
+> {
   children: ReactNode;
   variant?: 'primary' | 'outline' | 'ghost';
   size?: 'sm' | 'md' | 'lg';
@@ -16,6 +19,7 @@ export default function GradientButton({
   className,
   ...props
 }: GradientButtonProps) {
+  const reduceMotion = useReducedMotion();
   const sizeClasses = {
     sm: 'min-h-10 px-4 text-sm',
     md: 'min-h-11 px-5 text-sm',
@@ -28,34 +32,20 @@ export default function GradientButton({
     ghost: 'text-[var(--foreground)] hover:bg-[var(--accent)]',
   };
 
-  // Omit conflicting drag event props to avoid type errors with motion.button
-  const {
-    onDrag,
-    onDragStart,
-    onDragEnd,
-    onDragEnter,
-    onDragLeave,
-    onDragOver,
-    onDrop,
-    ...restProps
-  } = props;
-
   return (
-    <>
-      <motion.button
-        whileHover={{ y: -1 }}
-        whileTap={{ scale: 0.98 }}
-        transition={{ duration: 0.18, ease: 'easeOut' }}
-        className={cn(
-          'focus-ring inline-flex items-center justify-center rounded-lg font-semibold transition-colors duration-200 disabled:cursor-not-allowed disabled:opacity-50',
-          sizeClasses[size],
-          variantClasses[variant],
-          className
-        )}
-        {...restProps}
-      >
-        {children}
-      </motion.button>
-    </>
+    <motion.button
+      whileHover={reduceMotion ? undefined : { y: -1 }}
+      whileTap={reduceMotion ? undefined : { scale: 0.98 }}
+      transition={{ duration: 0.18, ease: 'easeOut' }}
+      className={cn(
+        'focus-ring inline-flex items-center justify-center rounded-lg font-semibold transition-colors duration-200 disabled:cursor-not-allowed disabled:opacity-50',
+        sizeClasses[size],
+        variantClasses[variant],
+        className
+      )}
+      {...props}
+    >
+      {children}
+    </motion.button>
   );
 }

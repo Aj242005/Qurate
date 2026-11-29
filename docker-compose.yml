@@ -9,21 +9,105 @@
 # ═══════════════════════════════════════════════════════════════
 
 services:
+  postgres-wal-init:
+    image: postgres:16-alpine
+    user: "0:0"
+    command: ["sh", "-c", "mkdir -p /wal_archive /backups && chown postgres:postgres /wal_archive /backups"]
+    volumes:
+      - pgwal:/wal_archive
+      - pgbackup:/backups
+    restart: "no"
+
   # ── PostgreSQL ─────────────────────────────────────────────
   postgres:
     image: postgres:16-alpine
     container_name: qurate-postgres
     restart: unless-stopped
-    environment:
-      POSTGRES_USER: ${POSTGRES_USER:-postgres}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+    env_file:
+      - ./backend-py/.env
+    command:
+      - postgres
+      - -c
+      - wal_level=replica
+      - -c
+      - archive_mode=on
+      - -c
+      - archive_timeout=60s
+      - -c
+      - archive_command=test ! -f /var/lib/postgresql/wal_archive/%f && cp %p /var/lib/postgresql/wal_archive/%f
     ports:
       - "5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
+      - pgwal:/var/lib/postgresql/wal_archive
+      - pgbackup:/var/lib/postgresql/backups
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres}"]
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\""]
       interval: 5s
+      timeout: 3s
+      retries: 5
+    depends_on:
+      postgres-wal-init:
+        condition: service_completed_successfully
+
+  postgres-backup:
+    image: postgres:16-alpine
+    container_name: qurate-postgres-backup
+    restart: unless-stopped
+    user: "postgres"
+    network_mode: "service:postgres"
+    env_file:
+      - ./backend-py/.env
+    volumes:
+      - pgbackup:/backups
+      - pgwal:/wal_archive
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: >
+      sh -c 'while true; do
+        stamp=$$(date -u +%Y%m%dT%H%M%SZ);
+        target="/backups/base-$$stamp";
+        mkdir -p "$$target";
+        if PGPASSWORD="$$POSTGRES_PASSWORD" pg_basebackup -h 127.0.0.1 -U "$$POSTGRES_USER" -D "$$target" -Ft -z -X stream -P; then
+          find /backups -mindepth 1 -maxdepth 1 -type d -mtime +7 -exec rm -rf {} +;
+          find /wal_archive -type f -mtime +8 -delete;
+        else
+          rm -rf "$$target";
+        fi;
+        sleep 86400;
+      done'
+
+  postgres-snapshot-init:
+    image: postgres:16-alpine
+    user: "0:0"
+    command: ["sh", "-c", "mkdir -p /snapshots && chown postgres:postgres /snapshots"]
+    volumes:
+      - pgsnapshots:/snapshots
+    restart: "no"
+
+  postgres-snapshots:
+    build:
+      context: ./backend-py/snapshot-worker
+    container_name: qurate-postgres-snapshots
+    user: "postgres"
+    restart: unless-stopped
+    env_file:
+      - ./backend-py/.env
+    environment:
+      POSTGRES_HOST: postgres
+      SNAPSHOT_DIR: /snapshots
+      SNAPSHOT_PORT: 8765
+    volumes:
+      - pgsnapshots:/snapshots
+    depends_on:
+      postgres:
+        condition: service_healthy
+      postgres-snapshot-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/health', timeout=2)"]
+      interval: 10s
       timeout: 3s
       retries: 5
 
@@ -56,14 +140,15 @@ services:
     environment:
       # Override host values to point to Docker service names
       POSTGRES_HOST: postgres
-      POSTGRES_USER: ${POSTGRES_USER:-postgres}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
       REDIS_HOST: redis
+      SNAPSHOT_WORKER_URL: http://postgres-snapshots:8765
       PORT: 1008
     depends_on:
       postgres:
         condition: service_healthy
       redis:
+        condition: service_healthy
+      postgres-snapshots:
         condition: service_healthy
 
   # ── Caddy (HTTPS reverse proxy) ───────────────────────────
@@ -83,6 +168,12 @@ services:
 
 volumes:
   pgdata:
+    driver: local
+  pgwal:
+    driver: local
+  pgbackup:
+    driver: local
+  pgsnapshots:
     driver: local
   redisdata:
     driver: local

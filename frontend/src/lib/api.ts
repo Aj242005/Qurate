@@ -1,7 +1,13 @@
 
-const BASE_URL = import.meta.env.VITE_BASE_URL || (import.meta.env.PROD 
-  ? 'http://34.131.253.6:1008' 
-  : 'http://localhost:1008');
+const configuredBaseUrl = import.meta.env.VITE_BASE_URL?.replace(/\/+$/, '');
+const BASE_URL = configuredBaseUrl || (import.meta.env.PROD ? '' : 'http://localhost:1008');
+
+function apiUrl(path: string) {
+  if (import.meta.env.PROD && !configuredBaseUrl) {
+    throw new Error('VITE_BASE_URL must point to the deployed Qurate API.');
+  }
+  return `${BASE_URL}${path}`;
+}
 
 type FetchOptions = {
   method?: string;
@@ -29,71 +35,61 @@ export function clearTokens() {
 
 async function tryRefresh(): Promise<boolean> {
   const { refreshToken } = getTokens();
-  console.log('[tryRefresh] Initialized. Refresh token available:', !!refreshToken);
   if (!refreshToken) return false;
 
   try {
-    console.log('[tryRefresh] Sending POST request to /refresh...');
-    const res = await fetch(`${BASE_URL}/refresh`, {
+    const res = await fetch(apiUrl('/refresh'), {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         refreshtoken: refreshToken,
       },
     });
-    console.log('[tryRefresh] Response status:', res.status);
+    if (!res.ok) return false;
 
     let newAccess = '';
     let newRefresh = '';
 
     try {
       const data = await res.clone().json() as ApiResponse;
-      console.log('[tryRefresh] JSON body response:', data);
       if (data && data.anotherValid && typeof data.anotherValid === 'object') {
         const tokens = data.anotherValid as Record<string, string>;
         newAccess = tokens.accessToken || tokens.accesstoken || '';
         newRefresh = tokens.refreshToken || tokens.refreshtoken || '';
       }
-    } catch (e) {
-      console.warn('[tryRefresh] JSON parsing failed or struct mismatched:', e);
+    } catch {
+      // Some deployments return rotated tokens only in response headers.
     }
 
     if (!newAccess || !newRefresh) {
       newAccess = res.headers.get('accesstoken') || '';
       newRefresh = res.headers.get('refreshtoken') || '';
-      console.log('[tryRefresh] Fallback to response headers. Access:', !!newAccess, 'Refresh:', !!newRefresh);
     }
 
     if (res.ok && newAccess && newRefresh) {
-      console.log('[tryRefresh] Success. Storing new tokens.');
       setTokens(newAccess, newRefresh);
       return true;
     }
-    console.warn('[tryRefresh] Failed. Response not OK or tokens missing.');
     return false;
-  } catch (err) {
-    console.error('[tryRefresh] Exception during fetch:', err);
+  } catch {
     return false;
   }
 }
 
-let isRefreshing = false;
-let refreshSubscribers: ((token: string) => void)[] = [];
+let refreshPromise: Promise<boolean> | null = null;
 
-function subscribeTokenRefresh(cb: (token: string) => void) {
-  refreshSubscribers.push(cb);
-}
-
-function onRefreshed(token: string) {
-  refreshSubscribers.forEach((cb) => cb(token));
-  refreshSubscribers = [];
+function refreshOnce() {
+  refreshPromise ??= tryRefresh().finally(() => {
+    refreshPromise = null;
+  });
+  return refreshPromise;
 }
 
 export async function apiFetch<T = unknown>(
   path: string,
   options: FetchOptions = {}
 ): Promise<{ ok: boolean; status: number; data: T; headers: Headers }> {
-  const { accessToken } = getTokens();
+  let { accessToken } = getTokens();
 
   const headers: Record<string, string> = {
     ...(options.isFormData ? {} : { 'Content-Type': 'application/json' }),
@@ -109,66 +105,37 @@ export async function apiFetch<T = unknown>(
     headers,
   };
 
-  if (options.body) {
+  if (options.body !== undefined) {
     fetchOpts.body = options.isFormData
       ? (options.body as FormData)
       : JSON.stringify(options.body);
   }
 
-  console.log(`[apiFetch] Request starting for path: ${path}, method: ${options.method || 'GET'}`);
-  let res = await fetch(`${BASE_URL}${path}`, fetchOpts);
-  console.log(`[apiFetch] Response status for ${path}:`, res.status);
+  let res = await fetch(apiUrl(path), fetchOpts);
 
   // Handle expired access token — try refresh
   if (res.status === 410) {
-    console.warn(`[apiFetch] Path ${path} returned 410 (Expired token).`);
-    if (!isRefreshing) {
-      console.log('[apiFetch] Triggering tryRefresh...');
-      isRefreshing = true;
-      tryRefresh().then((refreshed) => {
-        isRefreshing = false;
-        console.log('[apiFetch] tryRefresh finished. Result:', refreshed);
-        if (refreshed) {
-          const { accessToken: newToken } = getTokens();
-          onRefreshed(newToken);
-        } else {
-          console.warn('[apiFetch] Token refresh failed. Clearing tokens and redirecting.');
-          onRefreshed(''); // Unblock pending subscribers
-          clearTokens();
-          window.location.href = '/login';
-        }
-      }).catch((e) => {
-        isRefreshing = false;
-        console.error('[apiFetch] tryRefresh promise uncaught error:', e);
-        onRefreshed(''); // Unblock pending subscribers
-        clearTokens();
-        window.location.href = '/login';
-      });
+    if (await refreshOnce()) {
+      accessToken = getTokens().accessToken;
+      headers.accesstoken = accessToken;
+      res = await fetch(apiUrl(path), { ...fetchOpts, headers });
+    } else {
+      clearTokens();
+      if (path !== '/login' && path !== '/sign-up') window.location.assign('/login');
     }
-
-    console.log(`[apiFetch] Queueing request for ${path} until refresh finishes...`);
-    const retryOriginalRequest = new Promise<Response>((resolve) => {
-      subscribeTokenRefresh((token) => {
-        if (!token) {
-          console.warn(`[apiFetch] Retrying queued request for ${path} with empty token (refresh failed)`);
-        } else {
-          console.log(`[apiFetch] Retrying queued request for ${path} with new token`);
-        }
-        headers['accesstoken'] = token;
-        fetchOpts.headers = headers;
-        resolve(fetch(`${BASE_URL}${path}`, fetchOpts));
-      });
-    });
-
-    res = await retryOriginalRequest;
-    console.log(`[apiFetch] Retried request for ${path} finished. Status:`, res.status);
   }
 
   // Handle tampered/invalid token
-  if (res.status === 401 && path !== '/login') {
+  if (res.status === 401 && path !== '/login' && path !== '/sign-up') {
     clearTokens();
-    window.location.href = '/login';
+    window.location.assign('/login');
     return { ok: false, status: 401, data: {} as T, headers: res.headers };
+  }
+
+  if (res.status === 410 && path !== '/login' && path !== '/sign-up') {
+    clearTokens();
+    window.location.assign('/login');
+    return { ok: false, status: 410, data: {} as T, headers: res.headers };
   }
 
   let data: T;
@@ -207,8 +174,9 @@ export interface PromptResponse {
   status: number;
   message: string;
   data: {
-    type: 'text' | 'table' | 'graph';
+    type: 'text' | 'table' | 'graph' | 'confirmation';
     response: unknown;
+    starter?: string;
   };
 }
 
@@ -216,8 +184,9 @@ export interface ChatHistoryItem {
   role: 'user' | 'assistant';
   content: string;
   response: {
-    type: 'text' | 'table' | 'graph';
+    type: 'text' | 'table' | 'graph' | 'confirmation';
     response: unknown;
+    starter?: string;
   };
   timestamp: string;
 }
@@ -244,8 +213,14 @@ export async function apiLogin(payload: LoginPayload) {
     refreshToken = res.headers.get('refreshtoken') || '';
   }
 
-  if (accessToken && refreshToken) {
+  if (res.ok && data?.status === 200 && accessToken && refreshToken) {
     setTokens(accessToken, refreshToken);
+  } else if (res.ok && data?.status === 200) {
+    return {
+      ...res,
+      ok: false,
+      data: { ...data, message: 'The server did not return a valid session.' },
+    };
   }
 
   return res;
@@ -258,11 +233,66 @@ export async function apiSignUp(payload: SignUpPayload) {
   });
 }
 
-export async function apiPrompt(prompt: string) {
-  return apiFetch<PromptResponse>('/prompt2query', {
+export async function apiPrompt(prompt: string, onProgress?: (message: string) => void) {
+  const fetchStream = () => fetch(apiUrl('/prompt2query/stream'), {
     method: 'POST',
-    body: { prompt },
+    headers: { 'Content-Type': 'application/json', accesstoken: getTokens().accessToken },
+    body: JSON.stringify({ prompt }),
   });
+  let res = await fetchStream();
+  if (res.status === 410) {
+    if (await refreshOnce()) {
+      res = await fetchStream();
+    } else {
+      clearTokens();
+      window.location.assign('/login');
+      throw new Error('Your session expired. Please sign in again.');
+    }
+  }
+  if (res.status === 401 || res.status === 410) {
+    clearTokens();
+    window.location.assign('/login');
+    throw new Error('Session expired');
+  }
+  if (!res.ok || !res.body) throw new Error('Could not start the query stream');
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let result: PromptResponse | undefined;
+  while (true) {
+    const { value, done } = await reader.read();
+    buffer += decoder.decode(value, { stream: !done });
+    let boundary: number;
+    while ((boundary = buffer.indexOf('\n\n')) >= 0) {
+      const frame = buffer.slice(0, boundary).replace(/\r/g, '');
+      buffer = buffer.slice(boundary + 2);
+      const event = frame.match(/^event: (.+)$/m)?.[1];
+      const data = frame.match(/^data: (.+)$/m)?.[1];
+      if (!data) continue;
+      const parsed = JSON.parse(data);
+      if (event === 'progress') onProgress?.(parsed);
+      if (event === 'result') result = parsed as PromptResponse;
+      if (event === 'error') throw new Error(String(parsed));
+    }
+    if (done) break;
+  }
+  if (!result) throw new Error('Query stream ended without a result');
+  return { ok: true, status: 200, data: result, headers: res.headers };
+}
+
+export async function apiSummarizeResult(type: 'table' | 'graph', starter: string, data: unknown) {
+  return apiFetch<{ status: number; message: string; anotherValid?: { summary?: string } }>(
+    '/summarize-result',
+    { method: 'POST', body: { type, starter, data } },
+  );
+}
+
+export async function apiConfirmOperation(token: string) {
+  return apiFetch<{ status: number; message: string; data?: { type: 'text'; response: string } }>(
+    '/confirm-operation',
+    { method: 'POST', body: { token } },
+  );
 }
 
 export async function apiChatHistory() {

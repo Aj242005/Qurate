@@ -1,6 +1,7 @@
 import { useState } from 'react';
-import { motion } from 'motion/react';
-import { ArrowUpDown } from 'lucide-react';
+import { motion, useReducedMotion } from 'motion/react';
+import { ArrowUpDown, Sparkles } from 'lucide-react';
+import { apiSummarizeResult } from '@/lib/api';
 
 interface TableData {
   columns: string[];
@@ -9,11 +10,27 @@ interface TableData {
 
 interface TableMessageProps {
   data: TableData;
+  starter?: string;
 }
 
-export default function TableMessage({ data }: TableMessageProps) {
+export default function TableMessage({ data, starter }: TableMessageProps) {
   const [sortCol, setSortCol] = useState<number | null>(null);
   const [sortAsc, setSortAsc] = useState(true);
+  const [summary, setSummary] = useState('');
+  const [summarizing, setSummarizing] = useState(false);
+  const reduceMotion = useReducedMotion();
+  const summarize = async () => {
+    if (summarizing) return;
+    setSummarizing(true);
+    try {
+      const result = await apiSummarizeResult('table', starter || '', { columns: data.columns, rows: data.rows.slice(0, 100) });
+      setSummary(result.data.anotherValid?.summary || 'I could not summarize this table. Please try again.');
+    } catch {
+      setSummary('I could not summarize this table. Please try again.');
+    } finally {
+      setSummarizing(false);
+    }
+  };
 
   // Defensive: if data is missing or malformed, render as text
   if (!data || !Array.isArray(data.columns) || !Array.isArray(data.rows)) {
@@ -55,9 +72,9 @@ export default function TableMessage({ data }: TableMessageProps) {
 
   return (
     <motion.div
-      initial={{ opacity: 0, y: 10 }}
-      animate={{ opacity: 1, y: 0 }}
-      transition={{ duration: 0.22, ease: 'easeOut' }}
+      initial={reduceMotion ? false : { opacity: 0.6, clipPath: 'inset(0 0 100% 0 round 16px)' }}
+      animate={reduceMotion ? { opacity: 1 } : { opacity: 1, clipPath: 'inset(0 0 0% 0 round 16px)' }}
+      transition={{ duration: reduceMotion ? 0.15 : 0.35, ease: 'easeOut' }}
       className="flex justify-start"
     >
       <div className="max-w-[94%] rounded-2xl rounded-tl-md border border-[var(--border)] bg-[var(--card)] p-4">
@@ -65,22 +82,26 @@ export default function TableMessage({ data }: TableMessageProps) {
           <span className="text-xs font-semibold text-[var(--primary)]">Table result</span>
           <span className="text-xs text-[var(--muted-foreground)]">{rows.length} rows</span>
         </div>
+        {starter && <p className="mb-3 text-sm text-[var(--muted-foreground)]">{starter}</p>}
+        <button onClick={summarize} disabled={summarizing} className="focus-ring mb-3 inline-flex min-h-11 items-center gap-2 rounded-lg px-2 text-sm font-medium text-[var(--primary)] disabled:cursor-wait disabled:opacity-50" aria-label="Summarize this table">
+          <Sparkles size={14} /> {summarizing ? 'Summarizing…' : 'Summarize this table'}
+        </button>
+        {summary && <p className="mb-3 rounded-xl bg-[var(--accent)]/50 p-3 text-sm" aria-live="polite">{summary}</p>}
 
         <div className="overflow-x-auto rounded-xl border border-[var(--border)]">
           <table className="w-full text-left text-sm">
             <thead>
               <tr className="border-b border-[var(--border)] bg-[var(--accent)]/50">
                 {columns.map((col, i) => (
-                  <th
-                    key={i}
-                    onClick={() => handleSort(i)}
-                    className="cursor-pointer whitespace-nowrap px-4 py-2.5 font-semibold text-[var(--foreground)] transition-colors hover:text-[var(--primary)]"
-                    scope="col"
-                  >
-                    <span className="flex items-center gap-1.5">
+                  <th key={i} scope="col" aria-sort={sortCol === i ? (sortAsc ? 'ascending' : 'descending') : 'none'}>
+                    <button
+                      type="button"
+                      onClick={() => handleSort(i)}
+                      className="focus-ring flex min-h-11 items-center gap-1.5 whitespace-nowrap px-4 py-2.5 text-left font-semibold text-[var(--foreground)] transition-colors hover:text-[var(--primary)]"
+                    >
                       {col}
-                      <ArrowUpDown size={12} className="text-[var(--muted-foreground)]" />
-                    </span>
+                      <ArrowUpDown size={12} aria-hidden="true" className="text-[var(--muted-foreground)]" />
+                    </button>
                   </th>
                 ))}
               </tr>

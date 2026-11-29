@@ -1,13 +1,13 @@
 import { useRef, useState, useEffect } from 'react';
-import { motion, useScroll, useTransform } from 'motion/react';
+import { motion, useReducedMotion, useScroll, useTransform } from 'motion/react';
 import {
   Sparkles, MessageSquarePlus, FileSpreadsheet, Trash2, History,
   LogOut, Send, Paperclip
 } from 'lucide-react';
-import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip } from 'recharts';
 
 export default function MacbookScroll() {
   const containerRef = useRef<HTMLDivElement>(null);
+  const reduceMotion = useReducedMotion();
   const [step, setStep] = useState<'empty' | 'typing' | 'thinking' | 'result'>('empty');
   const [typedText, setTypedText] = useState('');
 
@@ -27,8 +27,12 @@ export default function MacbookScroll() {
   const screenOpacity = useTransform(scrollYProgress, [0.3, 0.5], [0, 1]);
 
   useEffect(() => {
-    let timer: any;
-    let typingInterval: any;
+    if (reduceMotion) {
+      setStep('result');
+      return;
+    }
+    let timer = 0;
+    let typingInterval = 0;
     let charIndex = 0;
     const prompt = "Compare Q1 revenue by region...";
 
@@ -36,21 +40,21 @@ export default function MacbookScroll() {
       setStep('empty');
       setTypedText('');
       
-      timer = setTimeout(() => {
+      timer = window.setTimeout(() => {
         setStep('typing');
         charIndex = 0;
-        typingInterval = setInterval(() => {
+        typingInterval = window.setInterval(() => {
           if (charIndex < prompt.length) {
             setTypedText(prompt.substring(0, charIndex + 1));
             charIndex++;
           } else {
-            clearInterval(typingInterval);
-            timer = setTimeout(() => {
+            window.clearInterval(typingInterval);
+            timer = window.setTimeout(() => {
               setStep('thinking');
               setTypedText('');
-              timer = setTimeout(() => {
+              timer = window.setTimeout(() => {
                 setStep('result');
-                timer = setTimeout(() => {
+                  timer = window.setTimeout(() => {
                   runSimulation();
                 }, 6000);
               }, 1500);
@@ -63,15 +67,15 @@ export default function MacbookScroll() {
     runSimulation();
 
     return () => {
-      clearTimeout(timer);
-      clearInterval(typingInterval);
+      window.clearTimeout(timer);
+      window.clearInterval(typingInterval);
     };
-  }, []);
+  }, [reduceMotion]);
 
   return (
     <section ref={containerRef} className="relative px-6 py-32 md:py-48">
       <motion.div
-        style={{ opacity }}
+        style={{ opacity: reduceMotion ? 1 : opacity }}
         className="mx-auto mb-16 max-w-2xl text-center"
       >
           <h2 className="text-3xl font-black tracking-[-0.025em] md:text-5xl">
@@ -84,7 +88,7 @@ export default function MacbookScroll() {
 
       {/* Laptop frame */}
       <motion.div
-        style={{ rotateX, scale, y }}
+        style={{ rotateX: reduceMotion ? 0 : rotateX, scale: reduceMotion ? 1 : scale, y: reduceMotion ? 0 : y }}
         className="mx-auto max-w-5xl"
       >
         <div
@@ -103,7 +107,7 @@ export default function MacbookScroll() {
 
           {/* Screen content */}
           <motion.div
-            style={{ y: screenY, opacity: screenOpacity }}
+            style={{ y: reduceMotion ? 0 : screenY, opacity: reduceMotion ? 1 : screenOpacity }}
             className="relative aspect-[16/9] overflow-hidden bg-[var(--background)]"
           >
             {/* Real Qurate Dashboard Inside Look */}
@@ -271,26 +275,20 @@ export default function MacbookScroll() {
                               <span className="text-[10px] font-medium text-[var(--q-purple)] uppercase tracking-wider">Graph Result</span>
                               <span className="text-[10px] text-[var(--muted-foreground)]">Growth trend</span>
                             </div>
-                            <div className="h-32 w-full">
-                              <ResponsiveContainer width="100%" height="100%">
-                                <BarChart data={[
-                                  { month: 'Jan', revenue: 45000 },
-                                  { month: 'Feb', revenue: 52000 },
-                                  { month: 'Mar', revenue: 61000 },
-                                ]}>
-                                  <defs>
-                                    <linearGradient id="mockBarGrad" x1="0" y1="0" x2="0" y2="1">
-                                      <stop offset="0%" stopColor="#863bff" />
-                                      <stop offset="100%" stopColor="#47bfff" />
-                                    </linearGradient>
-                                  </defs>
-                                  <CartesianGrid strokeDasharray="3 3" stroke="rgba(134,59,255,0.05)" />
-                                  <XAxis dataKey="month" tick={{ fontSize: 8, fill: 'var(--muted-foreground)' }} />
-                                  <YAxis tick={{ fontSize: 8, fill: 'var(--muted-foreground)' }} width={25} />
-                                  <Tooltip contentStyle={{ background: 'var(--card)', border: '1px solid var(--border)', borderRadius: 8, fontSize: 9 }} />
-                                  <Bar dataKey="revenue" fill="url(#mockBarGrad)" radius={[3, 3, 0, 0]} />
-                                </BarChart>
-                              </ResponsiveContainer>
+                            <div className="h-32 w-full" role="img" aria-label="Sample revenue trend: January 45 thousand dollars, February 52 thousand dollars, March 61 thousand dollars.">
+                              <div className="flex h-full items-end justify-around gap-4 border-b border-[var(--border)] px-6">
+                                {[
+                                  { month: 'Jan', height: '65%', value: '$45k' },
+                                  { month: 'Feb', height: '78%', value: '$52k' },
+                                  { month: 'Mar', height: '92%', value: '$61k' },
+                                ].map((point) => (
+                                  <div key={point.month} className="flex h-full flex-1 flex-col items-center justify-end gap-1">
+                                    <span className="text-[8px] text-[var(--muted-foreground)]">{point.value}</span>
+                                    <div className="w-2/3 rounded-t bg-[var(--primary)]" style={{ height: point.height }} />
+                                    <span className="pb-1 text-[8px] text-[var(--muted-foreground)]">{point.month}</span>
+                                  </div>
+                                ))}
+                              </div>
                             </div>
                           </div>
                         </div>

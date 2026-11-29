@@ -20,7 +20,7 @@
 
 **Qurate** transforms how you interact with your databases. Ask questions in plain English, Hindi, Telugu, Punjabi, or any of 12+ languages — and get instant responses as formatted text, sortable tables, or beautiful charts.
 
-[Getting Started](#-getting-started) · [Features](#-features) · [Architecture](#-architecture) · [API Reference](#-api-reference) · [Contributing](#-contributing)
+[Getting Started](#-getting-started) · [Features](#-features) · [Architecture](#-architecture) · [Project Briefing](PROJECT_BRIEFING.md) · [Testing](#testing) · [API Reference](#-api-reference) · [Contributing](#-contributing)
 
 </div>
 
@@ -45,9 +45,10 @@ Qurate is a full-stack AI platform that bridges the gap between natural language
 <td width="50%">
 
 ### 🧠 AI-Powered Pipeline
-- Natural language → SQL generation via **Gemini 3.1 Pro**
-- Built-in **security auditor** that validates every query before execution
-- Smart **response formatter** that chooses text, table, or graph output
+- Natural language → structured read-query plan via **OpenRouter**
+- Deterministic PostgreSQL SQL parsing and read-only execution
+- Friendly response starter with direct table or graph results
+- On-demand table and graph summaries
 - Conversation memory via MongoDB for contextual follow-ups
 
 </td>
@@ -75,7 +76,7 @@ Qurate is a full-stack AI platform that bridges the gap between natural language
 ### 🔐 Security & Auth
 - **JWT-based** authentication with access + refresh tokens
 - **Sandboxed PostgreSQL** databases per user
-- SQL **security auditing** via AI before every execution
+- Deterministic query validation; destructive table changes require user confirmation
 - Auto token refresh on 410 responses
 
 </td>
@@ -105,14 +106,24 @@ Qurate is a full-stack AI platform that bridges the gap between natural language
      ┌─────────────────────┼──────────────────────┐
      │            │                │               │
 ┌────▼─────┐ ┌───▼────────┐ ┌─────▼──────┐ ┌─────▼──────┐
-│  Redis   │ │  MongoDB   │ │ PostgreSQL │ │  Gemini AI │
-│  Cache   │ │  Atlas     │ │  Sandboxes │ │  3.1 Pro   │
+│  Redis   │ │  MongoDB   │ │ PostgreSQL │ │ OpenRouter │
+│  Cache   │ │  Atlas     │ │  Sandboxes │ │  Env Model │
 │          │ │            │ │            │ │            │
 │ • Tokens │ │ • Users    │ │ • Per-user │ │ • SQL Gen  │
 │ • User   │ │ • Chat Hist│ │   isolated │ │ • Security │
 │   cache  │ │ • Accounts │ │   databases│ │ • Formatter│
 └──────────┘ └────────────┘ └────────────┘ └────────────┘
 ```
+
+### Request and data flow
+
+1. The React client sends requests to FastAPI. Protected routes validate the access token; Redis stores refresh-token state, user-session cache entries, one-use write confirmations, and cached schema context.
+2. For a chat request, the backend opens only that account's PostgreSQL database, retrieves its public schema, and selects relevant schema and conversation context. OpenRouter receives that context and the user's prompt to plan a response.
+3. SQL token scanning and SQL AST validation run before execution. Reads run in a read-only transaction with a row limit and timeout. Results are returned to the frontend and persisted in the user's MongoDB chat history; they are not sent to the SQL-planning call.
+4. A supported write is shown for confirmation. The one-use confirmation is checked again, the backend snapshots the user's database, then commits the write, audit record, and version record in one PostgreSQL transaction. Excel/CSV imports use the same snapshot-and-version path.
+5. The frontend renders text, tables, or charts. A summary is a separate user action; only then is the selected result sent to OpenRouter, subject to request size limits.
+
+Redis is an auth/schema cache, not a write-behind buffer. PostgreSQL commits are synchronous. MongoDB holds accounts, recent chat history, retrieval metadata, and saved-query proposals.
 
 ### Tech Stack
 
@@ -125,7 +136,7 @@ Qurate is a full-stack AI platform that bridges the gap between natural language
 | **State** | Redux Toolkit | Auth, chat, and UI state management |
 | **API** | Native `fetch` wrapper | Auto token refresh, typed endpoints |
 | **Backend** | Python 3.12, FastAPI | Async REST API |
-| **AI** | Google Gemini 3.1 Pro | SQL generation, security audit, formatting |
+| **AI** | OpenRouter | Query planning and user-requested result summaries |
 | **Auth DB** | MongoDB Atlas | User accounts, chat history, sessions |
 | **Cache** | Redis 7 | Refresh token store, user session caching |
 | **User DB** | PostgreSQL 16 | Per-user sandboxed databases |
@@ -142,7 +153,7 @@ Qurate is a full-stack AI platform that bridges the gap between natural language
 - **PostgreSQL** 16+ running locally
 - **Redis** 7+ running locally (`redis-server`)
 - **MongoDB** connection (Atlas or local)
-- **Google Gemini API Key**
+- **OpenRouter API Key and model name**
 
 ### 1. Clone the Repository
 
@@ -163,7 +174,7 @@ uv pip install -r requirements.txt
 # Configure environment
 cp .env.example .env
 # Edit .env with your actual credentials:
-#   MONGO_URI, GEMINI_API_KEY, POSTGRES_USER, POSTGRES_PASSWORD, etc.
+#   MONGO_URI, OPENROUTER_API_KEY, OPENROUTER_MODEL, POSTGRES_USER, POSTGRES_PASSWORD, etc.
 
 # Start the server
 uvicorn src.main:server --port 1008 --reload
@@ -228,7 +239,7 @@ Qurate/
 │   ├── src/
 │   │   └── main.py              # Routes: login, signup, prompt, upload-excel
 │   ├── agents/
-│   │   └── agent.py             # AI pipeline: SQL gen → audit → execute → format
+│   │   └── agent.py             # OpenRouter planning, SQL validation, result shaping
 │   ├── decorators/
 │   │   └── auth.py              # JWT authentication decorator
 │   ├── models/                  # Pydantic models & response helpers
@@ -345,9 +356,36 @@ The language picker is accessible via the **🌐** button next to the microphone
 1. **JWT Authentication** — Short-lived access tokens (60 min) + long-lived refresh tokens (7 days)
 2. **Redis Token Store** — Refresh tokens are stored in Redis hashes (`refresh:{email}`) with 7-day TTL; tokens can be individually invalidated without affecting other sessions
 3. **User Session Cache** — Authenticated user details are cached in Redis (`user:{email}`) for 30 minutes, reducing MongoDB reads on every request
-4. **Sandboxed Databases** — Each user gets an isolated PostgreSQL database; cross-DB queries are impossible
-5. **AI Security Audit** — Every generated SQL query passes through a dedicated security agent before execution
-6. **No Raw SQL Exposure** — Users never see or write SQL; the AI generates and the auditor validates
+4. **Per-user Databases** — Each account connects through a dedicated non-superuser PostgreSQL role scoped to its own database; the admin credential handles provisioning and validated table-creation/import operations, not normal queries
+5. **Query Gate** — Reads are parsed, limited to known public tables, capped, and run read-only with a timeout
+6. **Deterministic Write Gate** — Supported table creation, inserts, filtered updates, row deletes, table drops, and column drops require a short-lived, one-use confirmation. SQL is checked before execution with token-level boundary scans and SQL AST validation. Unsupported commands remain rejected; each account is confined to its own database.
+7. **Versioned Database Changes** — Before each confirmed write or Excel/CSV import, the backend creates an encrypted full-database snapshot. The mutation, operation audit entry, and version-ledger entry commit together in PostgreSQL. If snapshot creation fails, the write does not run. `GET /database-audit` returns the latest 100 row changes, operations, and version metadata.
+8. **PostgreSQL Recovery** — Docker Compose enables WAL archiving to a dedicated volume and runs a daily compressed base backup, retaining seven days of base backups and eight days of WAL files. These cluster backups are separate from per-user change snapshots.
+9. **Context Retrieval** — Schema metadata and recent conversation turns are embedded and searched per database/user; only the top 20 schema matches and top five relevant conversation turns are included in SQL planning
+10. **Result Data Handling** — Query result rows are returned to the frontend and retained in that user's Mongo chat history; they are not placed in Redis or sent to the SQL-planning model. Explicit summarization sends the selected result to OpenRouter only after the user requests it.
+
+The model can draft named read-only routines through `POST /procedure-proposals`. Drafts must be reviewed with `PROCEDURE_ADMIN_TOKEN` through `GET /admin/procedure-proposals` and the admin approve/reject routes; an approved routine can be revoked. Users can list and run only their own approved routines through `/procedures`. These are saved, revalidated SELECT queries in MongoDB, not PostgreSQL `CREATE PROCEDURE` objects. Per-user database roles cannot create routines or other schema objects.
+
+Redis remains a schema/auth/confirmation cache; database changes commit directly in PostgreSQL transactions. Query-result rows are not write-behind buffered. MongoDB stores a bounded recent chat history and scoped vector metadata. The PostgreSQL provisioning account must be able to create roles/databases and transfer ownership of existing user objects; the Compose default `postgres` account has those privileges.
+
+### Per-user Database Versions
+
+Each committed supported write/import links to the previous committed version in `qurate_internal.database_versions`. Its referenced snapshot is the complete database state immediately before that write, stored as an AES-GCM encrypted custom-format `pg_dump` in the separate `pgsnapshots` Docker volume. The version ledger keeps the encrypted snapshot path, SHA-256 checksum, byte size, operation, actor, and statement hash. Snapshot encryption uses `SNAPSHOT_ENCRYPTION_KEY` (a URL-safe Base64-encoded 32-byte key); keep a protected backup of this key or the snapshots cannot be decrypted.
+
+These snapshots preserve prior states alongside the current live database. They are not yet exposed as a user-facing restore/rollback feature. Full snapshots are produced before each write, so snapshot time and storage grow with database size and write frequency. Monitor the `pgsnapshots` volume and add a retention/restore policy before using this design for large production databases.
+
+### PostgreSQL Backup and Recovery
+
+The Compose deployment stores PostgreSQL data, archived WAL, and base backups in separate local Docker volumes (`pgdata`, `pgwal`, and `pgbackup`). The backup worker runs as the `postgres` user, shares PostgreSQL's network namespace, and connects over loopback to satisfy the local replication rule. It takes a base backup immediately after PostgreSQL becomes healthy and then every 24 hours, prunes backups older than seven days, and prunes archived WAL older than eight days. These volumes are on the same host; copy them or use a remote backup target for host-level disaster recovery.
+
+Check backup and archive status:
+
+```sh
+docker compose logs postgres-backup
+docker compose exec postgres sh -c 'psql -U "$POSTGRES_USER" -d postgres -c "SELECT archived_count, failed_count, last_archived_wal, last_archived_time FROM pg_stat_archiver;"'
+```
+
+Before restoring, stop the backend and PostgreSQL services and preserve the current volumes. Restore requires a PostgreSQL 16 data directory from one `pg_basebackup` snapshot plus the archived WAL files that follow it; configure `restore_command` to copy WAL segments from the archive volume and create `recovery.signal` in the restored data directory. Set a `recovery_target_time` when point-in-time recovery is needed, then start PostgreSQL and verify the recovered database before reconnecting the backend. Do not delete or recreate the Docker volumes as a recovery step.
 
 ---
 
@@ -364,9 +402,45 @@ Sortable, scrollable data tables with alternating row colors. Click column heade
 ### Graph
 Auto-generated bar charts using Recharts with brand gradient fills. The AI automatically selects the best chart type based on the data shape.
 
+## Screenshots
+
+Sample dashboard captures using synthetic sales data. These show the current table, graph, and text response components.
+
+<table>
+  <tr>
+    <th>Table response</th>
+    <th>Graph response</th>
+    <th>Text response</th>
+  </tr>
+  <tr>
+    <td><img src="docs/screenshots/table-response.png" alt="Qurate dashboard showing a quarterly sales table" width="100%" /></td>
+    <td><img src="docs/screenshots/graph-response.png" alt="Qurate dashboard showing a quarterly sales bar graph" width="100%" /></td>
+    <td><img src="docs/screenshots/text-response.png" alt="Qurate dashboard showing a plain-language sales summary" width="100%" /></td>
+  </tr>
+</table>
+
 ---
 
 ## 🛠️ Development
+
+### Testing
+
+Run the frontend checks from `frontend/`:
+
+```bash
+npm run build
+npm run lint
+```
+
+Run all backend tests against disposable Postgres, Redis, MongoDB, and snapshot-worker services. Build the backend image first; the integration test uses synthetic records and makes OpenRouter calls only when the credentials in `backend-py/.env` are configured.
+
+```bash
+docker compose build backend
+docker compose -p qurate-tests -f backend-py/tests/docker-compose.yml --profile test run --rm test-runner
+docker compose -p qurate-tests -f backend-py/tests/docker-compose.yml down -v --remove-orphans
+```
+
+The suite covers SQL safety, retrieval fallbacks, malformed or hallucinated plans, misunderstanding detection, evaluation reporting over 1,000 synthetic records, and the end-to-end auth/query/write/snapshot/import/audit/procedure/summary flow. There is no browser-driven frontend suite or labeled 1,000-request live model benchmark in the repository. The test stack uses a dedicated project name and must not point at production databases.
 
 ### Frontend Scripts
 
@@ -389,18 +463,38 @@ Create a `.env` file in `backend-py/`:
 
 ```env
 MONGO_URI="mongodb+srv://..."
-GEMINI_API_KEY="your-gemini-api-key"
+OPENROUTER_API_KEY="your-openrouter-api-key"
+OPENROUTER_MODEL="provider/model-name"
+OPENROUTER_EMBEDDING_MODEL="openai/text-embedding-3-small"
 ACCESS_TOKEN_SECRET_KEY="your-secret"
-REFRESH_TOKNE_SECRET_KEY="your-refresh-secret"
+REFRESH_TOKEN_SECRET_KEY="your-refresh-secret"
 ACCESS_TOKEN_DURATION="60"
 REFRESH_TOKEN_DURATION="7"
-POSTGRES_PASSWORD="postgres"
+POSTGRES_PASSWORD="your-postgres-admin-password"
+POSTGRES_APP_ROLE_SECRET="a-different-long-random-secret-for-per-user-db-roles"
+PROCEDURE_ADMIN_TOKEN="a-long-random-token-for-routine-approval"
 POSTGRES_HOST="localhost"
 POSTGRES_USER="postgres"
 PORT=1008
 ```
 
 ---
+
+## ☁️ Deployment
+
+### Render backend
+
+The root `render.yaml` defines the FastAPI web service, private snapshot worker with a persistent 10 GB disk, and private Redis-compatible Key Value service. Create a Blueprint from this repository in Render and enter the prompted secrets in Render's dashboard; never commit `backend-py/.env`. The PostgreSQL server is external because Qurate provisions a separate database and restricted role for each account. Configure `POSTGRES_HOST`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, and `POSTGRES_PORT` for a PostgreSQL administrator allowed to create roles and databases, and allow Render network access to that host. MongoDB and OpenRouter credentials are also entered during Blueprint setup.
+
+The API starts only after its dependencies are reachable. The generated token, procedure, database-role, and snapshot-encryption keys are shared through a Render environment group. Keep those values stable after deployment: changing the role secret would make existing per-user database credentials differ, and changing the snapshot key would prevent decrypting older snapshots. The snapshot disk and both services use paid Render compute; review the current plan and disk price before applying the Blueprint.
+
+Set `CORS_ALLOWED_ORIGINS` to the exact Vercel production origin (comma-separated if you use more than one), for example `https://qurate.example.com`. Do not include a trailing slash. The API no longer permits every HTTP origin.
+
+### Vercel frontend CI/CD
+
+Import `Aj242005/Qurate` into Vercel and set the project **Root Directory** to `frontend`. Add `VITE_BASE_URL` in the Vercel production and preview environments, pointing to the Render API URL without a trailing slash. Each push to the connected GitHub branch then triggers Vercel's automatic build and deployment. The frontend build fails at request time with a clear configuration error if `VITE_BASE_URL` is missing; it does not silently call the retired DuckDNS endpoint.
+
+After the first Render and Vercel deploys, set the exact Vercel domain in Render's `CORS_ALLOWED_ORIGINS` and redeploy the API. If Vercel previews are used, add each required preview origin explicitly or disable cross-origin API access for previews.
 
 ## 🤝 Contributing
 
@@ -424,6 +518,6 @@ This project is licensed under the **MIT License** — see the [LICENSE](LICENSE
 
 **Built with 💜 by Akshit Jain**
 
-<sub>Powered by Gemini AI · React · FastAPI · PostgreSQL · MongoDB</sub>
+<sub>Powered by OpenRouter · React · FastAPI · PostgreSQL · MongoDB</sub>
 
 </div>

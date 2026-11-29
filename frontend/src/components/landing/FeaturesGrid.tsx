@@ -1,4 +1,4 @@
-import { motion } from 'motion/react';
+import { motion, useReducedMotion } from 'motion/react';
 import { MessageSquare, Table2, BarChart3, Mic, FileSpreadsheet, Globe, ShieldCheck } from 'lucide-react';
 import GlassCard from '@/components/ui/GlassCard';
 
@@ -48,17 +48,18 @@ const features = [
 ];
 
 export default function FeaturesGrid() {
+  const reduceMotion = useReducedMotion();
   return (
     <section className="relative overflow-hidden px-6 py-24 md:py-32">
       <motion.div
         aria-hidden
-        animate={{ x: ['-8%', '8%', '-8%'], opacity: [0.55, 0.9, 0.55] }}
-        transition={{ duration: 14, repeat: Infinity, ease: 'easeInOut' }}
+        animate={reduceMotion ? { opacity: 0.55 } : { x: ['-8%', '8%', '-8%'], opacity: [0.55, 0.9, 0.55] }}
+        transition={reduceMotion ? { duration: 0 } : { duration: 14, repeat: Infinity, ease: 'easeInOut' }}
         className="pointer-events-none absolute inset-x-0 top-12 mx-auto h-40 max-w-5xl rounded-full bg-[linear-gradient(90deg,transparent,rgba(255,157,181,0.12),rgba(255,184,107,0.16),transparent)] blur-2xl"
       />
       <div className="mx-auto max-w-6xl">
         <motion.div
-          initial={{ opacity: 0, y: 20 }}
+          initial={reduceMotion ? false : { opacity: 0, y: 20 }}
           whileInView={{ opacity: 1, y: 0 }}
           viewport={{ once: true }}
           transition={{ duration: 0.6 }}
@@ -76,11 +77,11 @@ export default function FeaturesGrid() {
           {features.map((feature, i) => (
             <motion.div
               key={feature.title}
-              initial={{ opacity: 0, y: 18 }}
+              initial={reduceMotion ? false : { opacity: 0, y: 18 }}
               whileInView={{ opacity: 1, y: 0 }}
               viewport={{ once: true, margin: '-80px' }}
               transition={{ duration: 0.5, delay: i * 0.06, ease: 'easeOut' }}
-              whileHover={{ y: -5 }}
+              whileHover={reduceMotion ? undefined : { y: -5 }}
               className={feature.span}
             >
               <GlassCard
@@ -101,7 +102,7 @@ export default function FeaturesGrid() {
         </div>
 
         <motion.div
-          initial={{ opacity: 0, y: 24 }}
+          initial={reduceMotion ? false : { opacity: 0, y: 24 }}
           whileInView={{ opacity: 1, y: 0 }}
           viewport={{ once: true }}
           transition={{ duration: 0.55, ease: 'easeOut' }}
