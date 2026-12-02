@@ -1,6 +1,14 @@
 import { createSlice, createAsyncThunk, type PayloadAction } from '@reduxjs/toolkit';
 import { apiLogin, apiSignUp, clearTokens, type LoginPayload, type SignUpPayload } from '@/lib/api';
 
+// The Dec 2026 Qurate reset removed all server-side accounts and sessions.
+const authGeneration = '2026-12-02-full-reset';
+if (localStorage.getItem('qurate_auth_generation') !== authGeneration) {
+  clearTokens();
+  localStorage.removeItem('qurate_user');
+  localStorage.setItem('qurate_auth_generation', authGeneration);
+}
+
 interface AuthUser {
   name: string;
   email: string;

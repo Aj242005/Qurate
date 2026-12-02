@@ -1,7 +1,10 @@
 from fastapi import Request, HTTPException
+from starlette.concurrency import run_in_threadpool
+from postgresdb.main_postgres import _safe_db_name
 from utils.jwt import JWToken
 import functools
 import inspect
+import re
 from models import falseRes
 
 def authentication_decorator(accessToken : JWToken):
@@ -20,7 +23,32 @@ def authentication_decorator(accessToken : JWToken):
             if( token is not None):
                 tokenStatus = accessToken.verifyToken(token)
                 if(tokenStatus.status == 200):
-                    #hence the status of the token is verified
+                    user_id = tokenStatus.anotherValid.get("user_id")
+                    lookup = await run_in_threadpool(request.app.state.user_lookup, user_id=user_id) if user_id else None
+                    if lookup and lookup.get("status") != 200:
+                        raise HTTPException(status_code=503, detail="Account verification is temporarily unavailable.")
+                    if not lookup or not lookup.get("anotherValid"):
+                        raise HTTPException(status_code=401, detail="Account no longer exists. Please sign in again.")
+                    workspace_id = request.headers.get("x-workspace-id")
+                    request.state.database_name = _safe_db_name(tokenStatus.anotherValid["email"])
+                    request.state.conversation_id = str(user_id)
+                    request.state.workspace_role = "owner"
+                    if workspace_id:
+                        if not re.fullmatch(r"[0-9a-f]{32}", workspace_id):
+                            raise HTTPException(status_code=403, detail="Workspace access denied.")
+                        try:
+                            workspace = await run_in_threadpool(request.app.state.workspace_lookup, workspace_id)
+                        except Exception:
+                            raise HTTPException(status_code=503, detail="Workspace verification is temporarily unavailable.")
+                        member = next(
+                            (entry for entry in (workspace or {}).get("members", []) if entry.get("user_id") == user_id),
+                            None,
+                        )
+                        if not member:
+                            raise HTTPException(status_code=403, detail="Workspace access denied.")
+                        request.state.database_name = workspace["database"]
+                        request.state.conversation_id = f"{user_id}:{workspace_id}"
+                        request.state.workspace_role = member["role"]
                     return await childFunc(request=request, *args, **kwargs, verifiedObj = tokenStatus.anotherValid)
                 else:
                     if(tokenStatus.status == 565):

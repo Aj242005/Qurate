@@ -7,7 +7,7 @@ import './index.css';
 import App from './App.tsx';
 import { Analytics } from '@vercel/analytics/react';
 // Apply saved theme on load
-const savedTheme = localStorage.getItem('qurate_theme') || 'dark';
+const savedTheme = localStorage.getItem('qurate_theme') || 'light';
 document.documentElement.classList.toggle('dark', savedTheme === 'dark');
 
 

@@ -11,7 +11,7 @@ interface UiState {
 function getInitialTheme(): Theme {
   const stored = localStorage.getItem('qurate_theme') as Theme | null;
   if (stored === 'light' || stored === 'dark') return stored;
-  return 'dark';
+  return 'light';
 }
 
 const initialState: UiState = {

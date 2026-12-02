@@ -1,4 +1,5 @@
 from pymongo import MongoClient
+from pymongo.errors import DuplicateKeyError
 from models import userModel
 import datetime
 import hashlib
@@ -9,11 +10,66 @@ class MongoDB:
         self.mongoclient = MongoClient(uri)
         self.database = self.mongoclient["main-db"]
         self.collection = self.database["user"]
+        self.collection.create_index("email", unique=True)
         self.chat_collection = self.database["chat_history"]
         self.schema_vector_collection = self.database["schema_vectors"]
         self.conversation_vector_collection = self.database["conversation_vectors"]
         self.procedure_proposal_collection = self.database["procedure_proposals"]
         self.approved_procedure_collection = self.database["approved_procedures"]
+        self.workspace_collection = self.database["workspaces"]
+        self.invitation_collection = self.database["workspace_invitations"]
+        self.workspace_collection.create_index("workspace_id", unique=True)
+        self.invitation_collection.create_index("token_sha256", unique=True)
+        self.invitation_collection.create_index("expires_at", expireAfterSeconds=0)
+
+    def createWorkspace(self, workspace_id: str, name: str, dbname: str, user_id: str, email: str) -> dict:
+        workspace = {
+            "workspace_id": workspace_id,
+            "name": name,
+            "database": dbname,
+            "owner_user_id": user_id,
+            "members": [{"user_id": user_id, "email": email, "role": "owner"}],
+            "created_at": datetime.datetime.now(datetime.timezone.utc),
+        }
+        self.workspace_collection.insert_one(workspace)
+        workspace.pop("_id", None)
+        return workspace
+
+    def getWorkspace(self, workspace_id: str) -> dict | None:
+        return self.workspace_collection.find_one({"workspace_id": workspace_id}, {"_id": 0})
+
+    def listWorkspaces(self, user_id: str) -> list[dict]:
+        return list(self.workspace_collection.find(
+            {"members.user_id": user_id},
+            {"_id": 0, "database": 0},
+        ).sort("created_at", 1))
+
+    def createWorkspaceInvitation(self, invitation: dict) -> None:
+        self.invitation_collection.insert_one(invitation)
+
+    def getWorkspaceInvitation(self, token_sha256: str) -> dict | None:
+        return self.invitation_collection.find_one({"token_sha256": token_sha256}, {"_id": 0})
+
+    def addWorkspaceMember(self, workspace_id: str, user_id: str, email: str, role: str) -> bool:
+        result = self.workspace_collection.update_one(
+            {"workspace_id": workspace_id, "members.user_id": {"$ne": user_id}},
+            {"$push": {"members": {"user_id": user_id, "email": email, "role": role}}},
+        )
+        return result.modified_count == 1
+
+    def removeWorkspaceMember(self, workspace_id: str, user_id: str) -> bool:
+        result = self.workspace_collection.update_one(
+            {"workspace_id": workspace_id, "owner_user_id": {"$ne": user_id}},
+            {"$pull": {"members": {"user_id": user_id}}},
+        )
+        return result.modified_count == 1
+
+    def acceptWorkspaceInvitation(self, token_sha256: str) -> bool:
+        result = self.invitation_collection.update_one(
+            {"token_sha256": token_sha256, "accepted_at": None},
+            {"$set": {"accepted_at": datetime.datetime.now(datetime.timezone.utc)}},
+        )
+        return result.modified_count == 1
 
     def addUserInfoToDB(self, userInfo: userModel.User):
         try:
@@ -23,6 +79,12 @@ class MongoDB:
                 "status": 201,
                 "message": f"User with name : {userInfo.name} have been added to the database",
                 "anotherValid": {"inserted_id": str(response.inserted_id)}
+            }
+        except DuplicateKeyError:
+            return {
+                "status": 409,
+                "message": "An account with this email already exists",
+                "anotherValid": None,
             }
         except Exception as e:
             print(f"DB Error: {e}")

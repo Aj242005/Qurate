@@ -6,13 +6,20 @@ class UserRes(BaseModel):
     name: Annotated[str, Field(description="Name of the user", max_length=50, min_length=1)]
     email: Annotated[EmailStr, Field(description="email id of the user")]
     purpose: Annotated[str | None, Field(default=None, description="purpose of using this application")]
-    gender: Annotated[str, Field(description="Gender of the user")]
-    password: Annotated[str, Field(description="Encrypted password of the user")]
-    phone_number: Annotated[int, Field(description="Phone number of the user",gt=999999999,lt=10000000000)]
+    gender: Annotated[str | None, Field(default=None, description="Optional gender")]
+    password: Annotated[str, Field(description="Password during signup; hashed before storage", min_length=12)]
+    phone_number: Annotated[int | None, Field(default=None, description="Optional phone number", gt=999999999, lt=10000000000)]
+
+    @field_validator("email")
+    @classmethod
+    def _normalize_email(cls, value: str) -> str:
+        return value.lower()
 
     @field_validator("gender")
     @classmethod
-    def _check_for_gender(cls, value: str) -> str:
+    def _check_for_gender(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
         if value.lower() not in ["male", "female", "others", "do not specify"]:
             raise ValueError("Not a valid Gender")
         return value.lower()
@@ -31,3 +38,8 @@ class User(UserRes):
 class loginReq(BaseModel):
     email:Annotated[EmailStr,Field(description="email id of the user")]
     password:Annotated[str,Field(description="password in string format by the user")]
+
+    @field_validator("email")
+    @classmethod
+    def _normalize_email(cls, value: str) -> str:
+        return value.lower()

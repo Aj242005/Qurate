@@ -30,6 +30,10 @@
 
 Qurate is a full-stack AI platform that bridges the gap between natural language and SQL. Built for analysts, developers, and non-technical users alike, it provides:
 
+**Current state (December 2026):** Personal accounts and isolated team databases are implemented. Owners and admins can issue email-addressed invitations with admin/member roles. Owners can remove admins or members; admins can remove members. Team access is free during beta. Automatic invitation delivery needs SMTP configuration; otherwise the app supplies a copyable link. Billing, SSO, and published paid plans are not implemented. The active decisions are recorded in [PRODUCT.md](PRODUCT.md) and [DESIGN.md](DESIGN.md).
+
+For automatic team invitations, configure `PUBLIC_APP_URL`, `SMTP_HOST`, `SMTP_PORT`, `SMTP_FROM`, and optionally `SMTP_USERNAME` and `SMTP_PASSWORD` in the backend environment. Without SMTP, the workspace manager produces a link bound to the invitee's email address. The invitee signs in or signs up with that address and accepts the link within seven days.
+
 - **Conversational Database Queries** — Ask questions like "Show me top 10 customers by revenue" and get structured results
 - **Multi-Modal Responses** — Every answer is rendered as the best-fit format: text, interactive tables, or auto-generated charts
 - **Cross-Language Voice Input** — Speak your queries in English, Hindi, Telugu, Punjabi, Tamil, Bengali, and more
@@ -54,11 +58,11 @@ Qurate is a full-stack AI platform that bridges the gap between natural language
 </td>
 <td width="50%">
 
-### 🎨 Premium UI
-- **Awwwards-quality** glassmorphic design
+### Interface
+- **Layered 3D landing scene** showing schema, query, and result
 - **Dark/Light mode** with persistent theme toggle
-- **Framer Motion** animations throughout
-- MacBook scroll parallax, animated counters, bento grid layout
+- **Working chart/table preview** with labeled example data
+- **Focused dashboard** and simplified account forms
 
 </td>
 </tr>
@@ -155,6 +159,8 @@ Redis is an auth/schema cache, not a write-behind buffer. PostgreSQL commits are
 - **MongoDB** connection (Atlas or local)
 - **OpenRouter API Key and model name**
 
+For the container stack, configure `backend-py/.env`, then run `docker compose up -d --build`. PostgreSQL is exposed only on `127.0.0.1:55432`; the API uses port 1008. The Caddy HTTPS proxy is optional: run `docker compose --profile proxy up -d` when ports 80 and 443 are available. The default stack does not bind those ports.
+
 ### 1. Clone the Repository
 
 ```bash
@@ -210,7 +216,7 @@ Qurate/
 │   │   │   ├── dashboard/       # Chat, Sidebar, Voice, Excel Upload
 │   │   │   ├── landing/         # Hero, MacbookScroll, Features, Stats
 │   │   │   ├── ui/              # GlassCard, GradientButton, ThemeToggle
-│   │   │   ├── Navbar.tsx       # Responsive glassmorphic nav
+│   │   │   ├── Navbar.tsx       # Responsive public navigation
 │   │   │   └── ProtectedRoute.tsx
 │   │   ├── lib/
 │   │   │   ├── api.ts           # Native fetch wrapper with auto-refresh
@@ -219,7 +225,7 @@ Qurate/
 │   │   │   ├── Landing.tsx      # Hero + scroll + features + stats + CTA
 │   │   │   ├── Login.tsx        # Glassmorphic login form
 │   │   │   ├── SignUp.tsx       # Full registration form
-│   │   │   ├── Pricing.tsx      # 3-tier pricing cards
+│   │   │   ├── Pricing.tsx      # Current access and planned team features
 │   │   │   └── Dashboard.tsx    # AI chat interface
 │   │   ├── store/
 │   │   │   ├── store.ts         # Redux store config
@@ -404,7 +410,11 @@ Auto-generated bar charts using Recharts with brand gradient fills. The AI autom
 
 ## Screenshots
 
-Sample dashboard captures using synthetic sales data. These show the current table, graph, and text response components.
+Current landing page (December 2026, browser capture):
+
+![Qurate landing page with layered 3D schema, query, and result planes](docs/screenshots/landing-2026.png)
+
+The dashboard captures below use synthetic sales data from the earlier interface. The table, graph, and text result types remain in the current dashboard; the surrounding UI has since changed.
 
 <table>
   <tr>

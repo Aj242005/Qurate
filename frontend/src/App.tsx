@@ -9,6 +9,7 @@ const SignUp = lazy(() => import('@/pages/SignUp'));
 const Pricing = lazy(() => import('@/pages/Pricing'));
 const About = lazy(() => import('@/pages/About'));
 const Dashboard = lazy(() => import('@/pages/Dashboard'));
+const JoinWorkspace = lazy(() => import('@/pages/JoinWorkspace'));
 
 function App() {
   return (
@@ -21,6 +22,7 @@ function App() {
             <Route path="/signup" element={<SignUp />} />
             <Route path="/pricing" element={<Pricing />} />
             <Route path="/about" element={<About />} />
+            <Route path="/join" element={<JoinWorkspace />} />
             <Route
               path="/dashboard"
               element={

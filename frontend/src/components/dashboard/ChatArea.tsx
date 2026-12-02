@@ -1,16 +1,19 @@
 import { useEffect, useRef } from 'react';
-import { useSelector } from 'react-redux';
+import { useDispatch, useSelector } from 'react-redux';
 import { motion } from 'motion/react';
-import { Database, FileSpreadsheet, Mic, Sparkles } from 'lucide-react';
+import { Database, FileSpreadsheet, Sparkles } from 'lucide-react';
 import type { RootState } from '@/store/store';
+import type { AppDispatch } from '@/store/store';
+import { sendPrompt } from '@/store/chatSlice';
 import TextMessage from './TextMessage';
 import TableMessage from './TableMessage';
 import GraphMessage from './GraphMessage';
 import ConfirmationMessage from './ConfirmationMessage';
 import LoadingShimmer from '@/components/ui/LoadingShimmer';
 
-export default function ChatArea() {
+export default function ChatArea({ onUploadExcel }: { onUploadExcel: () => void }) {
   const { messages, isLoading, progress } = useSelector((s: RootState) => s.chat);
+  const dispatch = useDispatch<AppDispatch>();
   const user = useSelector((s: RootState) => s.auth.user);
   const bottomRef = useRef<HTMLDivElement>(null);
 
@@ -21,35 +24,34 @@ export default function ChatArea() {
   // Empty state
   if (messages.length === 0 && !isLoading) {
     return (
-      <div className="flex flex-1 flex-col items-center justify-center px-6">
+      <div className="flex flex-1 flex-col items-center justify-center px-6 py-14">
         <motion.div
           initial={{ opacity: 0, scale: 0.9 }}
           animate={{ opacity: 1, scale: 1 }}
           transition={{ duration: 0.5 }}
           className="w-full max-w-2xl text-center"
         >
-          <div className="mx-auto mb-6 flex h-16 w-16 items-center justify-center rounded-2xl border border-[var(--border)] bg-[var(--card)]">
-            <Sparkles size={28} className="text-[var(--primary)]" />
-          </div>
-
-          <h2 className="text-2xl font-black tracking-[-0.02em]">
-            Good {getGreeting()}, {user?.name || 'there'}
+          <div className="mb-4 text-xs font-semibold uppercase tracking-[.18em] text-[var(--muted-foreground)]">Your workspace / Ready</div>
+          <h2 className="text-4xl font-semibold leading-tight tracking-[-0.055em] md:text-5xl">
+            What do you want to find out{user?.name ? `, ${user.name.split(' ')[0]}` : ''}?
           </h2>
           <p className="mx-auto mt-2 max-w-xl leading-7 text-[var(--muted-foreground)]">
-            Ask in your own words, speak in your preferred language, or import an Excel file to create a queryable database.
+            Ask about your tables, create a new one, or bring in a spreadsheet to explore.
           </p>
 
-          <div className="mt-8 grid gap-3 sm:grid-cols-3">
+          <div className="mt-10 grid gap-3 text-left sm:grid-cols-3">
             {[
-              { icon: Database, text: 'Show all tables in my database' },
-              { icon: FileSpreadsheet, text: 'Create a table from my sales file' },
-              { icon: Mic, text: 'Summarize revenue in Hindi' },
+              { icon: Database, text: 'Show my tables', action: () => dispatch(sendPrompt('Show all tables in my database')) },
+              { icon: FileSpreadsheet, text: 'Import a spreadsheet', action: onUploadExcel },
+              { icon: Sparkles, text: 'Create a tasks table', action: () => dispatch(sendPrompt('Create a tasks table with an id, task description, completion status, due date, and priority')) },
             ].map((suggestion) => (
               <motion.button
                 key={suggestion.text}
+                type="button"
+                onClick={suggestion.action}
                 whileHover={{ y: -2 }}
                 whileTap={{ scale: 0.97 }}
-                className="focus-ring rounded-2xl border border-[var(--border)] bg-[var(--card)] p-4 text-left text-sm text-[var(--muted-foreground)] transition-colors hover:border-[var(--primary)]/40 hover:text-[var(--foreground)]"
+                className="focus-ring min-h-36 border border-[var(--border)] bg-[var(--card)] p-5 text-left text-sm font-medium text-[var(--foreground)] transition-colors hover:border-[var(--primary)]"
               >
                 <suggestion.icon size={18} className="mb-3 text-[var(--primary)]" />
                 {suggestion.text}
@@ -118,11 +120,4 @@ export default function ChatArea() {
       </div>
     </div>
   );
-}
-
-function getGreeting() {
-  const hour = new Date().getHours();
-  if (hour < 12) return 'Morning';
-  if (hour < 17) return 'Afternoon';
-  return 'Evening';
 }

@@ -25,7 +25,8 @@ Rules:
 - Generate one SELECT, CREATE TABLE, INSERT ... VALUES, UPDATE ... WHERE, DELETE, DROP TABLE, or ALTER TABLE ... DROP COLUMN statement only. Never generate TRUNCATE, arbitrary DDL, or multiple statements.
 - CREATE TABLE must use a new public table name and explicit columns. Supported types are SMALLINT, INTEGER, BIGINT, SERIAL, BIGSERIAL, REAL, DOUBLE PRECISION, TEXT, BOOLEAN, DATE, UUID, JSON, JSONB, BYTEA, TIMESTAMP, TIME, NUMERIC/DECIMAL, VARCHAR, and CHAR (including precision where applicable). Supported column constraints are NOT NULL, PRIMARY KEY, UNIQUE, literal DEFAULT values, standard integer GENERATED [ALWAYS|BY DEFAULT] AS IDENTITY, and CHECK constraints over that column using literal comparisons or IN lists. Do not use foreign keys, generated expressions, custom identity sequence options, table-level constraints, or function-based defaults.
 - DELETE must target one table. DROP TABLE and DROP COLUMN must target one table/object without CASCADE.
-- INSERT must use an explicit column list and literal values. Omit identity columns so PostgreSQL assigns them; omit unspecified optional columns; never use DEFAULT, functions, RETURNING, or ON CONFLICT. UPDATE may use only literal values and must have a WHERE clause; do not use RETURNING.
+- INSERT must use an explicit column list. Omit identity columns so PostgreSQL assigns them; omit unspecified optional columns. Values may be literals, DEFAULT, CURRENT_DATE, or CURRENT_TIMESTAMP. UPDATE must have a WHERE clause and may use those same simple values. Do not use RETURNING or ON CONFLICT.
+- Use only column names actually listed for the target table. If the user asks for a due date, store it in an existing date/timestamp column. Use CURRENT_TIMESTAMP for an existing created_at/updated_at column when it has no default.
 - Every data write and destructive operation will be shown to the user and require explicit confirmation before execution.
 - Use "graph" only when the user asks for a chart/graph; otherwise use "table" for data results and "text" for clarification.
 - response_starter should be clear, friendly, and in the user's language. Do not claim findings before seeing results.
@@ -41,6 +42,16 @@ _SQL_ESCAPE_SIGNATURES = re.compile(
     r"^\s*COPY\b",
     re.IGNORECASE,
 )
+
+
+def _simple_write_value(value: exp.Expression) -> bool:
+    if isinstance(value, (exp.Literal, exp.Null, exp.Boolean, exp.CurrentDate, exp.CurrentTimestamp)):
+        return True
+    if isinstance(value, exp.Neg) and isinstance(value.this, exp.Literal):
+        return True
+    if isinstance(value, exp.Var) and value.name.upper() == "DEFAULT":
+        return True
+    return isinstance(value, exp.Anonymous) and value.name.upper() == "NOW" and not value.expressions
 
 
 class SchemaRetrievalError(RuntimeError):
@@ -157,6 +168,10 @@ class Agent:
         tables, documents = self._schema_documents(context)
         if not documents:
             return context
+        write_intent = bool(re.search(
+            r"\b(add|insert|save|record|create|update|edit|change|delete|remove|drop|alter|set)\b",
+            user_prompt.casefold(),
+        ))
         fingerprint = hashlib.sha256(context.encode("utf-8")).hexdigest()
         stored: list[dict] = []
         if self._vector_store:
@@ -200,6 +215,9 @@ class Agent:
             if item["kind"] == "column":
                 selected[table].add(item["column"])
         for table in selected:
+            if write_intent:
+                selected[table].update(line.strip().split()[0] for line in tables[table])
+                continue
             if not selected[table]:
                 ranked_columns = [
                     (score, item["column"]) for score, item in all_ranked
@@ -330,17 +348,43 @@ class Agent:
             return "No prior conversation."
         return "\n".join(f"USER: {turn.get('content', '')[:1000]}" for turn in requests[-5:])
 
+    @staticmethod
+    def _target_schema_context(context: str, sql: str) -> str:
+        try:
+            statement = sqlglot.parse_one(sql, read="postgres")
+            target = statement.this
+            if isinstance(target, exp.Schema):
+                target = target.this
+            if not isinstance(statement, (exp.Insert, exp.Update)) or not isinstance(target, exp.Table):
+                return ""
+            target_name = target.name.casefold()
+        except Exception:
+            return ""
+        block: list[str] = []
+        matching = False
+        for line in context.splitlines():
+            if line.startswith("Table: "):
+                if matching:
+                    break
+                matching = line.removeprefix("Table: ").strip().casefold() == target_name
+            if matching:
+                block.append(line)
+        return "\n".join(block)
+
     def _generate_plan(
         self,
         user_prompt: str,
         schema_context: str,
-        history_string: str
+        history_string: str,
+        correction: str = "",
     ) -> dict:
         human_msg = (
             f"Database schema:\n{schema_context}\n\n"
             f"Conversation history:\n{history_string}\n\n"
             f"User request: {user_prompt}"
         )
+        if correction:
+            human_msg += f"\n\nPrevious SQL was rejected: {correction}. Use only the listed columns and return a corrected JSON plan."
         messages = [
             ("system", SQL_GENERATION_SYSTEM),
             ("human", human_msg),
@@ -412,8 +456,8 @@ class Agent:
                 raise ValueError("INSERT is limited to 100 rows per request")
             for row in values:
                 cells = row.expressions if isinstance(row, exp.Tuple) else [row]
-                if len(cells) != len(columns) or any(not isinstance(cell, (exp.Literal, exp.Null, exp.Boolean)) for cell in cells):
-                    raise ValueError("INSERT values must be simple literals matching the listed columns")
+                if len(cells) != len(columns) or any(not _simple_write_value(cell) for cell in cells):
+                    raise ValueError("INSERT values must be literals, DEFAULT, or the current date/time")
             kind, detail = "insert_rows", ", ".join(columns)
         elif isinstance(query, exp.Create):
             target_expr = query.this
@@ -443,11 +487,11 @@ class Agent:
                         continue
                     if isinstance(kind, exp.DefaultColumnConstraint):
                         default = kind.this
-                        is_literal = isinstance(default, (exp.Literal, exp.Null, exp.Boolean)) or (
-                            isinstance(default, exp.Neg) and isinstance(default.this, exp.Literal)
+                        is_literal = _simple_write_value(default) and not (
+                            isinstance(default, exp.Var) or isinstance(default, exp.Anonymous)
                         )
                         if not is_literal:
-                            raise ValueError("CREATE TABLE defaults must be literal values")
+                            raise ValueError("CREATE TABLE defaults must be literals or the current date/time")
                         continue
                     if isinstance(kind, exp.GeneratedAsIdentityColumnConstraint):
                         if type_sql not in ("SMALLINT", "INT", "INTEGER", "BIGINT") or any(
@@ -500,8 +544,8 @@ class Agent:
                 column_name = assignment.this.name.casefold()
                 if column_name not in allowed_tables.get(target.name.casefold(), set()):
                     raise ValueError("UPDATE references a column outside the target table")
-                if not isinstance(assignment.expression, (exp.Literal, exp.Null, exp.Boolean)):
-                    raise ValueError("UPDATE values must be simple literals")
+                if not _simple_write_value(assignment.expression):
+                    raise ValueError("UPDATE values must be literals, DEFAULT, or the current date/time")
                 set_columns.append(column_name)
             if len(set_columns) != len(set(set_columns)):
                 raise ValueError("UPDATE cannot assign the same column more than once")
@@ -543,7 +587,7 @@ class Agent:
                 continue
             if table.name.casefold() not in allowed_tables and table.name.casefold() not in ctes:
                 raise ValueError(f"Table '{table.name}' is not in the user's public schema")
-        safe_functions = {"ABS", "AND", "AVG", "COALESCE", "COUNT", "DATE_TRUNC", "EXTRACT", "GREATEST", "LEAST", "LOWER", "MAX", "MIN", "NOT", "NULLIF", "OR", "ROUND", "SUM", "UPPER"}
+        safe_functions = {"ABS", "AND", "AVG", "COALESCE", "COUNT", "CURRENT_DATE", "CURRENT_TIMESTAMP", "DATE_TRUNC", "EXTRACT", "GREATEST", "LEAST", "LOWER", "MAX", "MIN", "NOT", "NOW", "NULLIF", "OR", "ROUND", "SUM", "UPPER"}
         if any(node.sql_name().upper() not in safe_functions for node in query.find_all(exp.Func)):
             raise ValueError("This query uses a function that is not on the safe allowlist")
         if isinstance(query, exp.Query) and query.find(exp.Into):
@@ -574,15 +618,22 @@ class Agent:
             chat_history = chat_history or []
 
             if progress:
-                progress("Checking the tables in your database…")
+                progress({"stage": "schema", "detail": "Inspecting table names and columns"})
             schema_context = self._get_schema_context(postgres_client, user_dbname, user_prompt)
+            if progress:
+                names = re.findall(r"(?m)^Table: ([a-zA-Z0-9_]+)$", schema_context)
+                progress({"stage": "schema_ready", "detail": (
+                    f"Using schema for {', '.join(names[:3])}" if names else "No matching tables found"
+                )})
 
+            if progress:
+                progress({"stage": "context", "detail": "Checking relevant conversation context"})
             history_string = (
                 self.retrieve_conversation_context(user_id, user_prompt, chat_history)
                 if user_id else self._build_history_string(chat_history)
             )
             if progress:
-                progress("Planning a safe way to answer…")
+                progress({"stage": "plan", "detail": "OpenRouter is preparing SQL from the selected schema"})
             plan = self._generate_plan(user_prompt, schema_context, history_string)
             if not plan["sql"].strip():
                 return trueRes.SuccessRes(

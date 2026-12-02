@@ -17,7 +17,7 @@ export default function Navbar() {
   const navLinks = [
     { to: '/', label: 'Home' },
     { to: '/about', label: 'About' },
-    { to: '/pricing', label: 'Pricing' },
+    { to: '/pricing', label: 'Access' },
   ];
 
   const handleLogout = () => {
@@ -30,12 +30,12 @@ export default function Navbar() {
       initial={{ y: 0, opacity: 1 }}
       animate={{ y: 0, opacity: 1 }}
       transition={{ duration: 0.5, ease: 'easeOut' }}
-      className="glass-strong fixed left-0 right-0 top-0 z-50"
+      className="q-public-nav fixed left-0 right-0 top-0 z-50"
     >
       <div className="mx-auto grid h-[4.5rem] max-w-7xl grid-cols-[1fr_auto_1fr] items-center gap-4 px-6">
         <NavLink to="/" className="focus-ring flex w-fit items-center gap-2.5 rounded-xl">
           <img src="/favicon.svg" alt="Qurate" className="h-7 w-7" />
-          <span className="text-xl font-bold tracking-[-0.03em] text-[var(--foreground)]">Qurate</span>
+          <span className="text-xl font-semibold tracking-[-0.05em] text-[var(--foreground)]">Qurate</span>
         </NavLink>
 
         <div className="hidden items-center justify-center gap-1 md:flex">
@@ -97,7 +97,7 @@ export default function Navbar() {
           initial={{ opacity: 0, height: 0 }}
           animate={{ opacity: 1, height: 'auto' }}
           exit={{ opacity: 0, height: 0 }}
-          className="glass-strong border-t border-[var(--border)] px-6 py-4 md:hidden"
+          className="q-public-nav border-t border-[var(--border)] px-6 py-4 md:hidden"
         >
           <div className="flex flex-col gap-2">
             {navLinks.map((link) => (

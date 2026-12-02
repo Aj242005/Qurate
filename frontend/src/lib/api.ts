@@ -31,6 +31,22 @@ function setTokens(access: string, refresh: string) {
 export function clearTokens() {
   localStorage.removeItem('accessToken');
   localStorage.removeItem('refreshToken');
+  localStorage.removeItem('qurate_active_workspace');
+}
+
+export function getActiveWorkspaceId() {
+  return localStorage.getItem('qurate_active_workspace') || '';
+}
+
+export function setActiveWorkspaceId(workspaceId: string) {
+  if (workspaceId) localStorage.setItem('qurate_active_workspace', workspaceId);
+  else localStorage.removeItem('qurate_active_workspace');
+}
+
+function workspaceHeaders(path: string): Record<string, string> {
+  const workspaceId = getActiveWorkspaceId();
+  if (!workspaceId || path.startsWith('/workspaces') || path.startsWith('/invitations')) return {};
+  return { 'X-Workspace-Id': workspaceId };
 }
 
 async function tryRefresh(): Promise<boolean> {
@@ -93,6 +109,7 @@ export async function apiFetch<T = unknown>(
 
   const headers: Record<string, string> = {
     ...(options.isFormData ? {} : { 'Content-Type': 'application/json' }),
+    ...workspaceHeaders(path),
     ...options.headers,
   };
 
@@ -159,8 +176,8 @@ export interface SignUpPayload {
   name: string;
   email: string;
   password: string;
-  phone_number: number;
-  gender: string;
+  phone_number?: number;
+  gender?: string;
   purpose?: string;
 }
 
@@ -236,7 +253,7 @@ export async function apiSignUp(payload: SignUpPayload) {
 export async function apiPrompt(prompt: string, onProgress?: (message: string) => void) {
   const fetchStream = () => fetch(apiUrl('/prompt2query/stream'), {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', accesstoken: getTokens().accessToken },
+    headers: { 'Content-Type': 'application/json', accesstoken: getTokens().accessToken, ...workspaceHeaders('/prompt2query/stream') },
     body: JSON.stringify({ prompt }),
   });
   let res = await fetchStream();

@@ -1,11 +1,13 @@
 # Qurate Project Briefing
 
-**Updated:** 2026-11-29
+**Updated:** 2026-12-02
 **Purpose:** Developer handoff for Qurate's current product, runtime flow, safeguards, and verification status.
 
 ## Product
 
-Qurate lets non-technical users ask questions about their data in natural language or by voice. It returns text, tables, or charts; users can import spreadsheet data, create tables, and request an explanation of a result. The frontend is a React/Vite SPA. FastAPI provides the backend API.
+The December 2026 reset removed all Qurate accounts and records from the configured cloud MongoDB and removed Qurate's local PostgreSQL, Redis, snapshot, backup, and proxy volumes. The fresh local services have been started again; no prior account or user data was restored. The frontend now has a 3D public landing, a plain product preview, focused workspace styling, and simpler account creation. Isolated team workspaces, owner/admin/member invitations, and role-limited member removal are implemented for the free beta. SMTP configuration is needed for automatic email delivery; without it owners copy an email-bound link. Billing, SSO, and self-service account deletion remain unimplemented. [PRODUCT.md](PRODUCT.md) and [DESIGN.md](DESIGN.md) record the active direction.
+
+Qurate serves analysts and the teammates who need to understand their data without writing SQL. It accepts natural-language or voice questions and returns text, tables, or charts; users can import spreadsheet data, create tables, and request an explanation of a result. The frontend is a React/Vite SPA. FastAPI provides the backend API.
 
 ## Runtime and data flow
 
@@ -14,9 +16,9 @@ flowchart LR
     User[Browser / React app] -->|REST and SSE, access token| API[FastAPI]
     API --> Auth[JWT validation]
     Auth --> Redis[Redis: refresh state, sessions, confirmations, schema cache]
-    API --> Mongo[MongoDB: accounts, chat, retrieval metadata, saved-query proposals]
+    API --> Mongo[MongoDB: accounts, workspaces, invitations, chat, retrieval metadata, saved-query proposals]
     API -->|schema + selected conversation context + prompt| LLM[OpenRouter model from OPENROUTER_MODEL]
-    API -->|per-account role| PG[(PostgreSQL per-user database)]
+    API -->|authorized workspace role| PG[(PostgreSQL personal or team database)]
     API -->|before each supported write| Snap[Snapshot worker]
     Snap -->|AES-GCM encrypted pg_dump| Volume[(pgsnapshots volume)]
     API -->|confirmed mutation + audit + version| PG
@@ -31,7 +33,7 @@ flowchart LR
 
 ### Request behavior
 
-1. Protected API routes authenticate the access token. Redis is used for refresh-token state, user-session entries, one-use write confirmations, and cached schema context.
+1. Protected API routes authenticate the access token and verify that its account still exists in cloud MongoDB. A selected team workspace is resolved only after membership verification; otherwise the request uses the personal database. Redis is used for refresh-token state, user-session entries, one-use write confirmations, and cached schema context.
 2. The planner retrieves the user's public schema and relevant conversation context. Schema and history are reduced before they are included in the OpenRouter planning request. The selected model is configured through `OPENROUTER_MODEL`.
 3. Generated SQL is scanned for unsafe signatures and parsed/validated before it reaches PostgreSQL. Reads are restricted to known public tables, run read-only, have a row limit, and use a statement timeout.
 4. Supported writes require a one-use confirmation. The backend revalidates the exact pending SQL, takes a pre-change snapshot, and commits the write plus operation/version ledger rows in a PostgreSQL transaction. Spreadsheet imports also snapshot before table creation and insertion.

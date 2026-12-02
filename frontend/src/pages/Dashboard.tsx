@@ -41,7 +41,7 @@ export default function Dashboard() {
           </div>
         )}
 
-        <ChatArea />
+        <ChatArea onUploadExcel={() => setExcelModalOpen(true)} />
         <ChatInput onUploadExcel={() => setExcelModalOpen(true)} />
       </div>
 

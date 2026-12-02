@@ -4,8 +4,6 @@ services:
     environment:
       POSTGRES_USER: qurate_test_admin
       POSTGRES_PASSWORD: qurate-test-only-password
-    ports:
-      - "55432:5432"
     tmpfs:
       - /var/lib/postgresql/data
     healthcheck:
@@ -16,8 +14,6 @@ services:
 
   redis:
     image: redis:7-alpine
-    ports:
-      - "56379:6379"
     command: ["redis-server", "--save", "", "--appendonly", "no"]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
@@ -27,8 +23,6 @@ services:
 
   mongo:
     image: mongo:7
-    ports:
-      - "57017:27017"
     tmpfs:
       - /data/db
     healthcheck:

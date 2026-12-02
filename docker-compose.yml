@@ -36,7 +36,7 @@ services:
       - -c
       - archive_command=test ! -f /var/lib/postgresql/wal_archive/%f && cp %p /var/lib/postgresql/wal_archive/%f
     ports:
-      - "5432:5432"
+      - "127.0.0.1:55432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
       - pgwal:/var/lib/postgresql/wal_archive
@@ -155,6 +155,7 @@ services:
   caddy:
     image: caddy:2-alpine
     container_name: qurate-caddy
+    profiles: ["proxy"]
     restart: unless-stopped
     ports:
       - "80:80"

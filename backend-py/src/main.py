@@ -2,16 +2,19 @@ from fastapi import FastAPI, Response, Request, UploadFile, File, HTTPException,
 from fastapi.responses import StreamingResponse
 from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.concurrency import run_in_threadpool
 from dotenv import load_dotenv
 import asyncio
 import json
 import secrets
+import smtplib
 import os
 import hashlib
 import hmac
 import uuid
-from datetime import datetime, timezone
-from models import falseRes, userModel, trueRes, payload, promptModel
+from datetime import datetime, timezone, timedelta
+from email.message import EmailMessage
+from models import falseRes, userModel, trueRes, payload, promptModel, workspaceModel
 from utils import generateuuid, password
 from db import mongo
 from utils.jwt import JWToken
@@ -41,6 +44,9 @@ postgres_user    = _clean_env(os.getenv("POSTGRES_USER", "defaultUser@Qurate"))
 postgres_port    = int(_clean_env(os.getenv("POSTGRES_PORT", "5432")))
 postgres_role_secret = _clean_env(os.getenv("POSTGRES_APP_ROLE_SECRET") or postgres_pass)
 procedure_admin_token = _clean_env(os.getenv("PROCEDURE_ADMIN_TOKEN"))
+smtp_host = _clean_env(os.getenv("SMTP_HOST"))
+smtp_from = _clean_env(os.getenv("SMTP_FROM"))
+public_app_url = _clean_env(os.getenv("PUBLIC_APP_URL")).rstrip("/")
 
 server = FastAPI()
 
@@ -57,11 +63,13 @@ server.add_middleware(
     allow_origins=cors_origins,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-    allow_headers=["Content-Type", "accesstoken", "refreshtoken", "Authorization", "Accept", "X-Procedure-Admin-Token"],
+    allow_headers=["Content-Type", "accesstoken", "refreshtoken", "Authorization", "Accept", "X-Procedure-Admin-Token", "X-Workspace-Id"],
     expose_headers=["accesstoken", "refreshtoken"], 
 )
 
 mongo_db      = mongo.MongoDB(mongo_uri)
+server.state.user_lookup = mongo_db.retreieveUserInfo
+server.state.workspace_lookup = mongo_db.getWorkspace
 access_token  = JWToken(secret=access_secret,  duration=access_duration,  typeof="access")
 refresh_token = JWToken(secret=refresh_secret, duration=refresh_duration, typeof="refresh")
 redis_client  = RedisBasic()
@@ -120,6 +128,35 @@ def _open_admin_database(dbname: str) -> Postgres:
     )
 
 
+def _send_workspace_invite(email: str, workspace_name: str, token: str) -> bool:
+    if not (smtp_host and smtp_from and public_app_url):
+        return False
+    message = EmailMessage()
+    message["From"] = smtp_from
+    message["To"] = email
+    message["Subject"] = "Your Qurate workspace invitation"
+    message.set_content(
+        f"You have been invited to join {workspace_name} on Qurate.\n\n"
+        f"Open {public_app_url}/join?token={token}\n\n"
+        "This invitation expires in seven days and can only be accepted by this email address."
+    )
+    port = int(_clean_env(os.getenv("SMTP_PORT", "587")))
+    username = _clean_env(os.getenv("SMTP_USERNAME"))
+    password = _clean_env(os.getenv("SMTP_PASSWORD"))
+    if port == 465:
+        with smtplib.SMTP_SSL(smtp_host, port, timeout=10) as smtp:
+            if username:
+                smtp.login(username, password)
+            smtp.send_message(message)
+    else:
+        with smtplib.SMTP(smtp_host, port, timeout=10) as smtp:
+            smtp.starttls()
+            if username:
+                smtp.login(username, password)
+            smtp.send_message(message)
+    return True
+
+
 @server.get("/")
 def homeRoute():
     return {"status": 200, "message": "Welcome to Qurate Backend"}
@@ -147,26 +184,28 @@ def signUp(user: userModel.UserRes):
     user_model  = userModel.User(user_id=uuid, **user_model)
 
     email_check = mongo_db.retreieveUserInfo(email=user.email)
-    phone_check = mongo_db.retreieveUserInfo(phone_number=user.phone_number)
+    phone_check = mongo_db.retreieveUserInfo(phone_number=user.phone_number) if user.phone_number is not None else None
+
+    if email_check.get("status") != 200 or (phone_check and phone_check.get("status") != 200):
+        raise HTTPException(status_code=503, detail="Account storage is temporarily unavailable.")
 
     if (
-        (email_check and email_check.get("anotherValid") is not None) or
+        (email_check.get("anotherValid") is not None) or
         (phone_check and phone_check.get("anotherValid") is not None)
     ):
         return falseRes.ErrRes(
             status=409,
-            message="User with same email or phone number exists",
-            anotherValid={"email": user.email, "phone_number": user.phone_number}
+            message="An account with this email or phone number already exists",
+            anotherValid=None
         )
-
-    response = mongo_db.addUserInfoToDB(user_model)
 
     try:
         _provision_user_db(user.email)
     except Exception as e:
-        print(f"[WARN] Could not provision sandbox DB for {user.email}: {e}")
+        print(f"[ERROR] Could not provision sandbox DB for {user.email}: {e}")
+        raise HTTPException(status_code=503, detail="Your workspace could not be created. Please try again.")
 
-    return response
+    return mongo_db.addUserInfoToDB(user_model)
 
 
 @server.post("/login", response_model=falseRes.ErrRes | trueRes.SuccessRes)
@@ -222,6 +261,12 @@ def refreshTokenGeneration(response: Response, request: Request) -> falseRes.Err
                 raise HTTPException(status_code=401, detail="Invalid token payload")
 
             userEmail           = str(verificationStatus.anotherValid.get("email"))
+            user_id = verificationStatus.anotherValid.get("user_id")
+            account = mongo_db.retreieveUserInfo(user_id=user_id) if user_id else None
+            if account and account.get("status") != 200:
+                raise HTTPException(status_code=503, detail="Account verification is temporarily unavailable.")
+            if not account or not account.get("anotherValid"):
+                raise HTTPException(status_code=401, detail="Account no longer exists. Please sign in again.")
             refreshTokenStatus  = redis_client.checkRefreshTokenStatus(refreshToken=rfToken, email=userEmail)
 
             if refreshTokenStatus.anotherValid:
@@ -251,6 +296,124 @@ def refreshTokenGeneration(response: Response, request: Request) -> falseRes.Err
         raise HTTPException(status_code=404, detail="Refresh Token not found in the headers")
 
 
+@server.get("/workspaces")
+@authentication_decorator(access_token)
+async def list_workspaces(request: Request, verifiedObj: dict):
+    user_id = str(verifiedObj["user_id"])
+    workspaces = await run_in_threadpool(mongo_db.listWorkspaces, user_id)
+    return {"status": 200, "data": workspaces}
+
+
+@server.post("/workspaces")
+@authentication_decorator(access_token)
+async def create_workspace(body: workspaceModel.WorkspaceCreate, request: Request, verifiedObj: dict):
+    user_id = str(verifiedObj["user_id"])
+    workspace_id = uuid.uuid4().hex
+    dbname = _safe_db_name(f"workspace_{workspace_id}")
+    try:
+        await run_in_threadpool(_provision_user_database, dbname)
+        workspace = await run_in_threadpool(
+            mongo_db.createWorkspace, workspace_id, body.name.strip(),
+            dbname, user_id, str(verifiedObj["email"]),
+        )
+    except Exception:
+        raise HTTPException(status_code=503, detail="Workspace could not be created. Please try again.")
+    return {"status": 201, "data": {key: value for key, value in workspace.items() if key != "database"}}
+
+
+@server.get("/workspaces/{workspace_id}/members")
+@authentication_decorator(access_token)
+async def workspace_members(workspace_id: str, request: Request, verifiedObj: dict):
+    workspace = await run_in_threadpool(mongo_db.getWorkspace, workspace_id)
+    if not workspace or not any(m["user_id"] == verifiedObj["user_id"] for m in workspace["members"]):
+        raise HTTPException(status_code=403, detail="Workspace access denied.")
+    return {"status": 200, "data": workspace["members"]}
+
+
+@server.delete("/workspaces/{workspace_id}/members/{member_id}")
+@authentication_decorator(access_token)
+async def remove_workspace_member(workspace_id: str, member_id: str, request: Request, verifiedObj: dict):
+    workspace = await run_in_threadpool(mongo_db.getWorkspace, workspace_id)
+    if not workspace:
+        raise HTTPException(status_code=404, detail="Workspace not found.")
+    actor = next((m for m in workspace["members"] if m["user_id"] == verifiedObj["user_id"]), None)
+    target = next((m for m in workspace["members"] if m["user_id"] == member_id), None)
+    if not actor or not target:
+        raise HTTPException(status_code=403, detail="Workspace access denied.")
+    if target["role"] == "owner" or (
+        actor["role"] != "owner" and not (actor["role"] == "admin" and target["role"] == "member")
+    ):
+        raise HTTPException(status_code=403, detail="You cannot remove this workspace member.")
+    removed = await run_in_threadpool(mongo_db.removeWorkspaceMember, workspace_id, member_id)
+    if not removed:
+        raise HTTPException(status_code=409, detail="Member removal could not be completed.")
+    return {"status": 200, "message": "Member removed"}
+
+
+@server.post("/workspaces/{workspace_id}/invitations")
+@authentication_decorator(access_token)
+async def invite_workspace_member(
+    workspace_id: str, body: workspaceModel.InvitationCreate,
+    request: Request, verifiedObj: dict,
+):
+    workspace = await run_in_threadpool(mongo_db.getWorkspace, workspace_id)
+    actor = next(
+        (m for m in (workspace or {}).get("members", []) if m["user_id"] == verifiedObj["user_id"]),
+        None,
+    )
+    if not actor or actor["role"] not in ("owner", "admin"):
+        raise HTTPException(status_code=403, detail="Only workspace owners and admins can invite members.")
+    invited_email = str(body.email).lower()
+    if any(m["email"] == invited_email for m in workspace["members"]):
+        raise HTTPException(status_code=409, detail="This person is already a workspace member.")
+    token = secrets.token_urlsafe(36)
+    expires_at = datetime.now(timezone.utc) + timedelta(days=7)
+    await run_in_threadpool(mongo_db.createWorkspaceInvitation, {
+        "token_sha256": hashlib.sha256(token.encode()).hexdigest(),
+        "workspace_id": workspace_id,
+        "email": invited_email,
+        "role": body.role,
+        "created_by": verifiedObj["user_id"],
+        "expires_at": expires_at,
+        "accepted_at": None,
+    })
+    try:
+        emailed = await run_in_threadpool(_send_workspace_invite, invited_email, workspace["name"], token)
+    except Exception:
+        emailed = False
+    return {
+        "status": 201,
+        "data": {"token": token, "email": invited_email, "role": body.role, "expires_at": expires_at, "emailed": emailed},
+    }
+
+
+@server.post("/invitations/accept")
+@authentication_decorator(access_token)
+async def accept_workspace_invitation(
+    body: workspaceModel.InvitationAccept, request: Request, verifiedObj: dict,
+):
+    token_sha256 = hashlib.sha256(body.token.encode()).hexdigest()
+    invitation = await run_in_threadpool(mongo_db.getWorkspaceInvitation, token_sha256)
+    expiry = invitation["expires_at"] if invitation else None
+    if expiry and expiry.tzinfo is None:
+        expiry = expiry.replace(tzinfo=timezone.utc)
+    if not invitation or invitation["accepted_at"] or expiry <= datetime.now(timezone.utc):
+        raise HTTPException(status_code=410, detail="This invitation has expired or was already used.")
+    if invitation["email"] != str(verifiedObj["email"]).lower():
+        raise HTTPException(status_code=403, detail="Sign in with the invited email address.")
+    workspace = await run_in_threadpool(mongo_db.getWorkspace, invitation["workspace_id"])
+    if not workspace:
+        raise HTTPException(status_code=410, detail="This workspace no longer exists.")
+    added = await run_in_threadpool(
+        mongo_db.addWorkspaceMember, invitation["workspace_id"],
+        str(verifiedObj["user_id"]), invitation["email"], invitation["role"],
+    )
+    if not added and not any(m["user_id"] == verifiedObj["user_id"] for m in workspace["members"]):
+        raise HTTPException(status_code=409, detail="This invitation could not be accepted.")
+    await run_in_threadpool(mongo_db.acceptWorkspaceInvitation, token_sha256)
+    return {"status": 200, "data": {"workspace_id": invitation["workspace_id"]}}
+
+
 async def _prompt2query_handler(body: promptModel.PromptRequest, request: Request, verifiedObj: dict, progress=None) -> dict | falseRes.ErrRes:
     """
     Core handler (decorated separately so the decorator wraps cleanly).
@@ -262,16 +425,17 @@ async def _prompt2query_handler(body: promptModel.PromptRequest, request: Reques
       5. Persist both sides of the conversation to Mongo.
       6. Return typed response.
     """
-    email   = str(verifiedObj.get("email"))
     user_id = str(verifiedObj.get("user_id"))
+    dbname = request.state.database_name
+    conversation_id = request.state.conversation_id
     if progress:
         progress("Opening your database…")
 
-    history_res = mongo_db.getChatHistory(user_id=user_id, limit=200)
+    history_res = mongo_db.getChatHistory(user_id=conversation_id, limit=200)
     chat_history: list[dict] = history_res.get("anotherValid") or []
 
     try:
-        user_db = _open_user_db(email)
+        user_db = _open_user_database(dbname)
     except Exception as e:
         return falseRes.ErrRes(
             status=500,
@@ -283,22 +447,22 @@ async def _prompt2query_handler(body: promptModel.PromptRequest, request: Reques
         agent_res  = llm_agent.execute_agent_query(
             user_prompt=body.prompt,
             postgres_client=user_db,
-            user_dbname=_safe_db_name(email),
+            user_dbname=dbname,
             chat_history=chat_history,
             progress=progress,
-            user_id=user_id,
+            user_id=conversation_id,
         )
     except Exception as e:
         user_db.close()
         error_msg = f"Agent error: {str(e)}"
         mongo_db.appendChatMessage(
-            user_id=user_id,
+            user_id=conversation_id,
             role="user",
             content=body.prompt,
             response_obj={"type": "text", "response": body.prompt}
         )
         mongo_db.appendChatMessage(
-            user_id=user_id,
+            user_id=conversation_id,
             role="assistant",
             content=error_msg,
             response_obj={"type": "text", "response": error_msg}
@@ -318,7 +482,7 @@ async def _prompt2query_handler(body: promptModel.PromptRequest, request: Reques
         token = secrets.token_urlsafe(32)
         pending = {
             "user_id": user_id,
-            "database": _safe_db_name(email),
+            "database": dbname,
             "sql": pending_sql,
             "action": operation_data.get("action"),
             "table": operation_data.get("table"),
@@ -333,13 +497,13 @@ async def _prompt2query_handler(body: promptModel.PromptRequest, request: Reques
         operation_data["details"] = pending_sql
 
     mongo_db.appendChatMessage(
-        user_id=user_id,
+        user_id=conversation_id,
         role="user",
         content=body.prompt,
         response_obj={"type": "text", "response": body.prompt}
     )
     mongo_db.appendChatMessage(
-        user_id=user_id,
+        user_id=conversation_id,
         role="assistant",
         content=typed_response.get("starter") or (typed_response.get("response", "") if isinstance(typed_response.get("response"), str) else str(typed_response.get("response", ""))),
         response_obj=typed_response
@@ -454,9 +618,9 @@ def _is_procedure_admin(token: str) -> bool:
 async def draftProcedure(body: promptModel.ProcedureDraftRequest, request: Request, verifiedObj: dict):
     """Draft a reusable read-only query; it is never executed before admin approval."""
     user_id = str(verifiedObj.get("user_id"))
-    dbname = _safe_db_name(str(verifiedObj.get("email")))
+    dbname = request.state.database_name
     try:
-        user_db = _open_user_db(str(verifiedObj.get("email")))
+        user_db = _open_user_database(dbname)
     except Exception:
         return {"status": 503, "message": "Could not open your database"}
     try:
@@ -555,7 +719,7 @@ async def revokeApprovedProcedure(proposal_id: str, x_procedure_admin_token: str
 async def listApprovedProcedures(request: Request, verifiedObj: dict):
     return {"status": 200, "data": mongo_db.listApprovedProcedures(
         str(verifiedObj.get("user_id")),
-        _safe_db_name(str(verifiedObj.get("email"))),
+        request.state.database_name,
     )}
 
 
@@ -563,12 +727,12 @@ async def listApprovedProcedures(request: Request, verifiedObj: dict):
 @authentication_decorator(access_token)
 async def runApprovedProcedure(proposal_id: str, request: Request, verifiedObj: dict):
     user_id = str(verifiedObj.get("user_id"))
-    dbname = _safe_db_name(str(verifiedObj.get("email")))
+    dbname = request.state.database_name
     procedure = mongo_db.getApprovedProcedure(proposal_id, user_id, dbname)
     if not procedure:
         raise HTTPException(status_code=404, detail="Approved routine was not found")
     try:
-        user_db = _open_user_db(str(verifiedObj.get("email")))
+        user_db = _open_user_database(dbname)
     except Exception:
         return {"status": 503, "message": "Could not open your database"}
     try:
@@ -595,7 +759,7 @@ async def runApprovedProcedure(proposal_id: str, request: Request, verifiedObj: 
 @authentication_decorator(access_token)
 async def confirm_operation(body: promptModel.ConfirmOperationRequest, request: Request, verifiedObj: dict):
     user_id = str(verifiedObj.get("user_id"))
-    dbname = _safe_db_name(str(verifiedObj.get("email")))
+    dbname = request.state.database_name
     try:
         pending = redis_client.consumePendingOperation(body.token)
     except Exception:
@@ -612,7 +776,7 @@ async def confirm_operation(body: promptModel.ConfirmOperationRequest, request: 
     committed = False
     version_id = str(uuid.uuid4())
     try:
-        user_db = _open_user_db(str(verifiedObj.get("email")))
+        user_db = _open_user_database(dbname)
         user_db.cursor.execute("SELECT pg_advisory_lock(hashtext(%s))", (dbname,))
         lock_acquired = True
         redis_client.invalidateSchemaContext(dbname)
@@ -626,7 +790,12 @@ async def confirm_operation(body: promptModel.ConfirmOperationRequest, request: 
             elif current_table and line.startswith("  "):
                 allowed_tables[current_table].add(line.strip().split()[0].casefold())
         sql, action, table, column = llm_agent._validate_sql(pending["sql"], allowed_tables)
-        if (action, table, column) != (pending.get("action"), pending.get("table"), pending.get("column")):
+        # sqlglot expands SERIAL/BIGSERIAL into identity syntax when the reviewed
+        # SQL is serialized. Revalidating that same SQL changes the column-type
+        # description, but not the statement or its target.
+        if (action, table) != (pending.get("action"), pending.get("table")) or (
+            action != "create_table" and column != pending.get("column")
+        ):
             return {"status": 403, "message": "The operation changed and must be reviewed again"}
 
         role_name, _ = _database_role(dbname)
@@ -675,7 +844,7 @@ async def confirm_operation(body: promptModel.ConfirmOperationRequest, request: 
         if action in ("create_table", "drop_column", "drop_table"):
             redis_client.invalidateSchemaContext(dbname)
         mongo_db.appendChatMessage(
-            user_id=user_id, role="assistant", content=message,
+            user_id=request.state.conversation_id, role="assistant", content=message,
             response_obj={"type": "text", "response": message}
         )
         return {"status": 200, "message": "Operation confirmed", "data": {"type": "text", "response": message}}
@@ -704,12 +873,12 @@ async def confirm_operation(body: promptModel.ConfirmOperationRequest, request: 
 @authentication_decorator(access_token)
 async def getDatabaseAudit(request: Request, verifiedObj: dict):
     """Return the authenticated user's recent database change audit entries."""
-    dbname = _safe_db_name(str(verifiedObj.get("email")))
+    dbname = request.state.database_name
     admin_db = None
     try:
         admin_db = _open_admin_database(dbname)
         admin_db.ensureDatabaseVersionLedger(_database_role(dbname)[0])
-        user_db = _open_user_db(str(verifiedObj.get("email")))
+        user_db = _open_user_database(dbname)
     except Exception:
         if admin_db:
             admin_db.close()
@@ -752,7 +921,7 @@ async def getDatabaseAudit(request: Request, verifiedObj: dict):
 @authentication_decorator(access_token)
 async def getChatHistory(request: Request, verifiedObj: dict):
     """Returns the authenticated user's full chat history."""
-    user_id = str(verifiedObj.get("user_id"))
+    user_id = request.state.conversation_id
     res     = mongo_db.getChatHistory(user_id=user_id, limit=50)
     return res
 
@@ -761,7 +930,7 @@ async def getChatHistory(request: Request, verifiedObj: dict):
 @authentication_decorator(access_token)
 async def clearChatHistory(request: Request, verifiedObj: dict):
     """Clears the authenticated user's chat history."""
-    user_id = str(verifiedObj.get("user_id"))
+    user_id = request.state.conversation_id
     res     = mongo_db.clearChatHistory(user_id=user_id)
     return res
 
@@ -782,7 +951,7 @@ async def upload_excel(request: Request, verifiedObj: dict, file: UploadFile = F
     import io
     import re as _re
 
-    email = str(verifiedObj.get("email"))
+    dbname = request.state.database_name
 
     filename = file.filename or "upload.xlsx"
     if not filename.endswith((".xlsx", ".xls", ".csv")):
@@ -840,7 +1009,7 @@ async def upload_excel(request: Request, verifiedObj: dict, file: UploadFile = F
     create_sql = f'CREATE TABLE IF NOT EXISTS "{table_name}" ({col_defs});'
 
     try:
-        user_db = _open_user_db(email)
+        user_db = _open_user_database(dbname)
     except Exception as e:
         return falseRes.ErrRes(
             status=500,
@@ -855,7 +1024,6 @@ async def upload_excel(request: Request, verifiedObj: dict, file: UploadFile = F
     version_id = str(uuid.uuid4())
     snapshot = None
     try:
-        dbname = _safe_db_name(email)
         user_id = str(verifiedObj.get("user_id"))
         role_name, _ = _database_role(dbname)
         user_db.cursor.execute("SELECT pg_advisory_lock(hashtext(%s))", (dbname,))
@@ -910,13 +1078,13 @@ async def upload_excel(request: Request, verifiedObj: dict, file: UploadFile = F
     finally:
         if snapshot_created and not committed:
             try:
-                snapshot_store.delete(_safe_db_name(email), version_id)
+                snapshot_store.delete(dbname, version_id)
             except Exception:
                 pass
         if lock_acquired:
             try:
                 user_db.cursor.execute(
-                    "SELECT pg_advisory_unlock(hashtext(%s))", (_safe_db_name(email),)
+                    "SELECT pg_advisory_unlock(hashtext(%s))", (dbname,)
                 )
             except Exception:
                 pass

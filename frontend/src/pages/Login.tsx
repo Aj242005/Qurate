@@ -1,12 +1,13 @@
 import { useState } from 'react';
 import { motion, useReducedMotion } from 'motion/react';
-import { useNavigate, NavLink } from 'react-router';
+import { useNavigate, NavLink, useSearchParams } from 'react-router';
 import { useDispatch, useSelector } from 'react-redux';
 import { Mail, Lock, Eye, EyeOff, Loader2 } from 'lucide-react';
 import { loginUser, clearError } from '@/store/authSlice';
 import type { RootState, AppDispatch } from '@/store/store';
 import GradientButton from '@/components/ui/GradientButton';
 import ThemeToggle from '@/components/ui/ThemeToggle';
+import AuthScene from '@/components/auth/AuthScene';
 
 export default function Login() {
   const [email, setEmail] = useState('');
@@ -14,6 +15,7 @@ export default function Login() {
   const [showPassword, setShowPassword] = useState(false);
   const dispatch = useDispatch<AppDispatch>();
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
   const reduceMotion = useReducedMotion();
   const { loading, error } = useSelector((state: RootState) => state.auth);
 
@@ -22,25 +24,27 @@ export default function Login() {
     dispatch(clearError());
     const result = await dispatch(loginUser({ email: email.trim(), password }));
     if (loginUser.fulfilled.match(result)) {
-      navigate('/dashboard');
+      const next = searchParams.get('next');
+      navigate(next?.startsWith('/join?token=') ? next : '/dashboard');
     }
   };
 
   return (
-    <div className="relative flex min-h-screen items-center justify-center bg-[var(--background)] bg-gradient-mesh px-6">
-      <div className="fixed left-0 right-0 top-0 z-50 flex items-center justify-between px-6 py-4">
+    <div className="q-auth-shell">
+      <div className="q-auth-header fixed left-0 right-0 top-0 z-50 flex items-center justify-between px-6 py-4">
         <NavLink to="/" className="focus-ring flex items-center gap-2 rounded-xl">
           <img src="/favicon.svg" alt="Qurate" className="h-7 w-7" />
-          <span className="text-xl font-bold text-gradient">Qurate</span>
+          <span className="text-xl font-semibold tracking-[-.05em]">Qurate</span>
         </NavLink>
         <ThemeToggle />
       </div>
+      <AuthScene />
 
       <motion.div
         initial={{ opacity: 0, y: reduceMotion ? 0 : 24, scale: reduceMotion ? 1 : 0.98 }}
         animate={{ opacity: 1, y: 0, scale: 1 }}
         transition={{ duration: reduceMotion ? 0.16 : 0.35, ease: 'easeOut' }}
-        className="product-shadow w-full max-w-md rounded-3xl border border-[var(--border)] bg-[var(--card)] p-8"
+        className="q-auth-form-card"
       >
         <div className="mb-8 text-center">
           <h1 className="text-2xl font-black tracking-[-0.02em]">Welcome back</h1>
@@ -128,7 +132,7 @@ export default function Login() {
 
         <p className="mt-6 text-center text-sm text-[var(--muted-foreground)]">
           Do not have an account?{' '}
-          <NavLink to="/signup" className="focus-ring rounded-md font-semibold text-[var(--primary)] hover:underline">
+          <NavLink to={searchParams.get('next') ? `/signup?next=${encodeURIComponent(searchParams.get('next')!)}` : '/signup'} className="focus-ring rounded-md font-semibold text-[var(--primary)] hover:underline">
             Sign up
           </NavLink>
         </p>

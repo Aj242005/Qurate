@@ -377,3 +377,27 @@
   .animate-spin,
   .animate-pulse { animation: none !important; }
 }
+
+/* Product system: warm paper, ink, and a restrained chartreuse action colour. */
+:root {
+  --q-purple:#a4bc4e; --q-purple-deep:#c5df63; --q-cyan:#739b82; --q-mint:#427d66;
+  --background:#f2f1ec; --background-secondary:#e9ece5; --foreground:#172337;
+  --card:#ffffff; --card-foreground:#172337; --popover:#ffffff; --popover-foreground:#172337;
+  --primary:#253b43; --primary-foreground:#ffffff; --secondary:#e5ebdf; --secondary-foreground:#172337;
+  --muted:#e9ece5; --muted-foreground:#62706d; --accent:#e4ead9; --accent-foreground:#172337;
+  --border:#d3dcd4; --input:#cbd5cd; --ring:#698f77; --sidebar:#e9eee7;
+  --sidebar-foreground:#172337; --sidebar-primary:#253b43; --sidebar-primary-foreground:#ffffff;
+  --sidebar-accent:#dbe6d7; --sidebar-accent-foreground:#172337; --sidebar-border:#d1dcd2; --sidebar-ring:#698f77;
+  --chart-1:#698f77; --chart-2:#b5ce67; --chart-3:#4c746d; --chart-4:#91aa83; --chart-5:#537b8b;
+}
+.dark {
+  --background:#111c2e; --background-secondary:#19283a; --foreground:#f1f3ec;
+  --card:#1a2a3c; --card-foreground:#f1f3ec; --popover:#1a2a3c; --popover-foreground:#f1f3ec;
+  --primary:#d9f269; --primary-foreground:#172337; --secondary:#25374b; --secondary-foreground:#f1f3ec;
+  --muted:#25374b; --muted-foreground:#bdc9c1; --accent:#2c4550; --accent-foreground:#f1f3ec;
+  --border:#344654; --input:#415463; --ring:#d9f269; --sidebar:#162437;
+  --sidebar-foreground:#f1f3ec; --sidebar-primary:#d9f269; --sidebar-primary-foreground:#172337;
+  --sidebar-accent:#2c4550; --sidebar-accent-foreground:#f1f3ec; --sidebar-border:#344654; --sidebar-ring:#d9f269;
+}
+body { font-family:Bahnschrift,'Trebuchet MS',Arial,sans-serif; }
+.q-public-nav { background:var(--background); border-bottom:1px solid var(--border); }
