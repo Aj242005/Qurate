@@ -5,6 +5,8 @@ from utils.jwt import JWToken
 import functools
 import inspect
 import re
+import hashlib
+import json
 from models import falseRes
 
 def authentication_decorator(accessToken : JWToken):
@@ -55,6 +57,16 @@ def authentication_decorator(accessToken : JWToken):
                         request.state.workspace_role = member["role"]
                         request.state.workspace_id = workspace_id
                         request.state.workspace_access = member.get("access") or {}
+                        if member["role"] != "owner":
+                            # Never replay saved results from a wider grant after permissions change.
+                            grant = json.dumps(request.state.workspace_access, sort_keys=True)
+                            request.state.conversation_id += ":" + hashlib.sha256(grant.encode()).hexdigest()
+                    chat_id = request.headers.get("x-chat-id", "legacy")
+                    if chat_id != "legacy" and not re.fullmatch(r"[0-9a-f]{32}", chat_id):
+                        raise HTTPException(status_code=400, detail="Invalid chat identifier.")
+                    request.state.chat_scope = request.state.conversation_id
+                    if chat_id != "legacy":
+                        request.state.conversation_id += "#" + chat_id
                     return await childFunc(request=request, *args, **kwargs, verifiedObj = tokenStatus.anotherValid)
                 else:
                     if(tokenStatus.status == 565):

@@ -11,6 +11,8 @@ import json
 import math
 import hashlib
 import time
+from agents.shortcuts import simple_request
+from collections.abc import Callable
 
 SQL_GENERATION_SYSTEM = """You are an expert PostgreSQL query generator for the Qurate platform.
 
@@ -93,10 +95,14 @@ class OpenRouterChat:
                             for role, content in messages
                         ],
                         "temperature": 0,
+                        **({"reasoning": {"enabled": False}}
+                           if self.model.startswith("nvidia/nemotron-3.5-lightning") else {}),
                     },
-                    timeout=60,
+                    timeout=(4, 28),
                 )
-            except (requests.Timeout, requests.ConnectionError):
+            except requests.Timeout:
+                raise
+            except requests.ConnectionError:
                 if attempt:
                     raise
                 time.sleep(0.5)
@@ -137,7 +143,7 @@ class Agent:
                     "X-Title": os.getenv("OPENROUTER_APP_NAME", "Qurate"),
                 },
                 json={"model": self._embedding_model, "input": texts[offset:offset + 64]},
-                timeout=60,
+                timeout=(2, 4),
             )
             response.raise_for_status()
             items = response.json().get("data", [])
@@ -204,16 +210,18 @@ class Agent:
             except Exception:
                 stored = []
         try:
-            if len(documents) > 2000:
+            if len(documents) > 256:
                 raise ValueError("Schema is too large for one embedding index pass")
             if not stored:
-                embeddings = self._embed_texts([item["text"] for item in documents])
+                embeddings = self._embed_texts([item["text"] for item in documents] + [user_prompt[:2000]])
+                query_vector = embeddings.pop()
                 stored = [dict(item, embedding=vector) for item, vector in zip(documents, embeddings)]
                 if self._vector_store:
                     self._vector_store.replaceSchemaVectors(
                         dbname, fingerprint, self._embedding_model, stored
                     )
-            query_vector = self._embed_texts([user_prompt[:2000]])[0]
+            else:
+                query_vector = self._embed_texts([user_prompt[:2000]])[0]
             all_ranked = sorted(
                 ((self._cosine(query_vector, item["embedding"]), item) for item in stored),
                 key=lambda pair: pair[0], reverse=True,
@@ -283,14 +291,17 @@ class Agent:
                 if text and key not in known:
                     missing.append({"key": key, "text": text, "timestamp": timestamp, "role": role})
             if missing:
-                embeddings = self._embed_texts([entry["text"] for entry in missing])
+                embeddings = self._embed_texts([entry["text"] for entry in missing] + [user_prompt[:2000]])
+                query_vector = embeddings.pop()
+                additions = [dict(entry, embedding=embedding) for entry, embedding in zip(missing, embeddings)]
                 self._vector_store.upsertConversationVectors(
                     user_id, self._embedding_model,
-                    [dict(entry, embedding=embedding) for entry, embedding in zip(missing, embeddings)],
+                    additions,
                 )
-                vectors = self._vector_store.getConversationVectors(user_id, self._embedding_model)
+                vectors.extend(additions)
+            else:
+                query_vector = self._embed_texts([user_prompt[:2000]])[0]
             vectors = [item for item in vectors if item.get("key") in history_keys]
-            query_vector = self._embed_texts([user_prompt[:2000]])[0]
             ranked = sorted(
                 vectors,
                 key=lambda item: self._cosine(query_vector, item.get("embedding", [])),
@@ -682,10 +693,11 @@ class Agent:
         user_prompt: str,
         postgres_client: Postgres,
         user_dbname: str,
-        chat_history: list[dict] | None = None,
+        chat_history: list[dict] | Callable[[], list[dict]] | None = None,
         progress=None,
         user_id: str = "",
         schema_name: str = "public",
+        selected_table: str | None = None,
     ) -> trueRes.SuccessRes | falseRes.ErrRes:
         """
         Full pipeline:
@@ -699,26 +711,47 @@ class Agent:
 
             if progress:
                 progress({"stage": "schema", "detail": "Inspecting table names and columns"})
-            schema_context = self._get_schema_context(postgres_client, user_dbname, user_prompt)
+            validation_context = self._get_schema_context(postgres_client, user_dbname)
+            names = re.findall(r"(?m)^Table: (.+)$", validation_context)
             if progress:
-                names = re.findall(r"(?m)^Table: ([a-zA-Z0-9_]+)$", schema_context)
-                column_count = sum(line.startswith("  ") for line in schema_context.splitlines())
                 progress({"stage": "schema_ready", "detail": (
-                    f"Using {', '.join(names[:3])} ({column_count} columns)" if names else "No matching tables found"
+                    f"Found {len(names)} accessible table{'s' if len(names) != 1 else ''}" if names else "This workspace has no tables"
                 )})
-
-            if progress:
-                progress({"stage": "context", "detail": "Checking relevant conversation context"})
-            history_string = (
-                self.retrieve_conversation_context(user_id, user_prompt, chat_history)
-                if user_id else self._build_history_string(chat_history)
-            )
-            if progress:
-                progress({"stage": "plan", "detail": "OpenRouter is preparing SQL from the selected schema"})
-            plan = self._generate_plan(
-                user_prompt, schema_context, history_string,
-                **({"scoped_views": True} if schema_name != "public" else {}),
-            )
+            if selected_table and selected_table not in names:
+                return falseRes.ErrRes(status=400, message="Table unavailable", anotherValid={
+                    "type": "text", "response": "This table is no longer available. Refresh the table map and choose another table."})
+            plan = simple_request(user_prompt, names, selected_table)
+            history_string = "No prior conversation."
+            if plan:
+                if progress:
+                    progress({"stage": "direct", "detail": "Using a built-in action for this request"})
+                if "type" in plan:
+                    return trueRes.SuccessRes(status=200, message="Schema result", anotherValid=plan)
+            else:
+                if selected_table:
+                    tables, _ = self._schema_documents(validation_context)
+                    schema_context = f"Table: {selected_table}\n" + "\n".join("  " + c for c in tables[selected_table])
+                    user_prompt = f"Current table: {selected_table}. Use it for references like 'this table'.\n{user_prompt}"
+                else:
+                    schema_context = self._retrieve_schema_context(
+                        validation_context, getattr(postgres_client, "schema_cache_key", user_dbname), user_prompt)
+                if progress:
+                    matched = re.findall(r"(?m)^Table: (.+)$", schema_context)
+                    progress({"stage": "context", "detail": (
+                        f"Checking this chat for context on {', '.join(matched[:3])}" if matched
+                        else "Checking this chat for context"
+                    )})
+                history = chat_history() if callable(chat_history) else chat_history
+                history_string = (
+                    self.retrieve_conversation_context(user_id, user_prompt, history)
+                    if user_id else self._build_history_string(history)
+                )
+                if progress:
+                    progress({"stage": "plan", "detail": "Preparing a plan with OpenRouter"})
+                plan = self._generate_plan(
+                    user_prompt, schema_context, history_string,
+                    **({"scoped_views": True} if schema_name != "public" else {}),
+                )
             if not plan["sql"].strip():
                 return trueRes.SuccessRes(
                     status=200,
@@ -726,9 +759,7 @@ class Agent:
                     anotherValid={"type": "text", "response": plan["response_starter"]}
                 )
 
-            # Retrieval limits what reaches the model. Authorization must use the
-            # complete live schema: a relevant table can be absent from top-k.
-            validation_context = self._get_schema_context(postgres_client, user_dbname)
+            # Authorize against the full, role-scoped schema, independent of retrieval.
             allowed_tables: dict[str, set[str]] = {}
             current_table = ""
             for line in validation_context.splitlines():
@@ -746,7 +777,7 @@ class Agent:
                     "UPDATE condition references a column outside", "Table '",
                 ))
                 if repairable:
-                    full_context = self._get_schema_context(postgres_client, user_dbname)
+                    full_context = validation_context
                     target_context = self._target_schema_context(full_context, plan["sql"])
                     if target_context:
                         original_statement = sqlglot.parse_one(plan["sql"], read="postgres")

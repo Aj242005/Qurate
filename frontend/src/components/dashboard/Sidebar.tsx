@@ -3,36 +3,34 @@ import { useDispatch, useSelector } from 'react-redux';
 import { useNavigate } from 'react-router';
 import {
   MessageSquarePlus, FileSpreadsheet, LogOut,
-  PanelLeftClose, Trash2, LayoutDashboard, CreditCard,
+  PanelLeftClose, Table2, LayoutDashboard, CreditCard,
 } from 'lucide-react';
 import type { RootState, AppDispatch } from '@/store/store';
 import { logout } from '@/store/authSlice';
-import { clearChatHistory, clearMessages } from '@/store/chatSlice';
+import { newChatId, startChat } from '@/store/chatSlice';
 import { toggleSidebar } from '@/store/uiSlice';
 import ThemeToggle from '@/components/ui/ThemeToggle';
+import Threads from './Threads';
 import WorkspaceSwitcher from './WorkspaceSwitcher';
 
 interface SidebarProps {
   onUploadExcel: () => void;
   onDashboards: () => void;
+  onTables: () => void;
+  view: string;
   onChat: () => void;
 }
 
-export default function Sidebar({ onUploadExcel, onDashboards, onChat }: SidebarProps) {
+export default function Sidebar({ onUploadExcel, onDashboards, onTables, view, onChat }: SidebarProps) {
   const dispatch = useDispatch<AppDispatch>();
   const navigate = useNavigate();
   const sidebarOpen = useSelector((s: RootState) => s.ui.sidebarOpen);
   const user = useSelector((s: RootState) => s.auth.user);
 
+  const { isLoading, historyRequest } = useSelector((s: RootState) => s.chat);
   const handleNewChat = () => {
-    dispatch(clearMessages());
+    dispatch(startChat(newChatId()));
     onChat();
-  };
-
-  const handleClearHistory = () => {
-    if (!window.confirm('Delete your chat history? This cannot be undone.')) return;
-    dispatch(clearChatHistory());
-    dispatch(clearMessages());
   };
 
   const handleLogout = () => {
@@ -57,7 +55,7 @@ export default function Sidebar({ onUploadExcel, onDashboards, onChat }: Sidebar
             animate={{ x: 0, opacity: 1 }}
             exit={{ x: -280, opacity: 0 }}
             transition={{ duration: 0.25, ease: 'easeOut' }}
-            className="fixed left-0 top-0 z-40 flex h-full w-72 shrink-0 flex-col border-r border-[var(--border)] bg-[var(--sidebar)] md:relative"
+            className="fixed left-0 top-0 z-40 workspace-nav flex h-full w-64 shrink-0 flex-col border-r border-[var(--border)] bg-[var(--sidebar)] md:relative"
           >
             {/* Logo */}
             <div className="flex items-center justify-between border-b border-[var(--border)] px-5 py-4">
@@ -78,33 +76,17 @@ export default function Sidebar({ onUploadExcel, onDashboards, onChat }: Sidebar
 
             {/* Actions */}
             <div className="flex-1 overflow-y-auto px-3 py-4">
-              <p className="px-3 pb-4 text-[10px] font-semibold uppercase tracking-[.16em] text-[var(--muted-foreground)]">Analysis</p>
+
               <button
-                onClick={handleNewChat}
+                onClick={handleNewChat} disabled={isLoading || !!historyRequest}
                 className="focus-ring mb-2 flex w-full items-center gap-2.5 rounded-md bg-[var(--primary)] px-4 py-3 text-sm font-semibold text-[var(--primary-foreground)] transition-colors hover:opacity-90"
               >
                 <MessageSquarePlus size={16} /> New Chat
               </button>
-              <button type="button" onClick={onDashboards} className="focus-ring flex w-full items-center gap-2.5 rounded-xl px-4 py-2.5 text-sm text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[var(--foreground)]"><LayoutDashboard size={16} /> Dashboards</button>
-
-              <div className="mt-6 mb-2 px-2 text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">
-                Your data
-              </div>
-
-              <button
-                onClick={onUploadExcel}
-                className="focus-ring flex w-full items-center gap-2.5 rounded-xl px-4 py-2.5 text-sm text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
-              >
-                <FileSpreadsheet size={16} /> Import spreadsheet
-              </button>
-
-              <button
-                onClick={handleClearHistory}
-                className="focus-ring flex w-full items-center gap-2.5 rounded-xl px-4 py-2.5 text-sm text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)]"
-              >
-                <Trash2 size={16} /> Clear History
-              </button>
-
+              <button type="button" className="nav-link" aria-pressed={view === 'tables'} onClick={onTables}><Table2 size={16}/>Tables</button>
+              <button type="button" className="nav-link" aria-pressed={view === 'dashboards'} onClick={onDashboards}><LayoutDashboard size={16} />Dashboards</button>
+              <button type="button" className="nav-link" onClick={onUploadExcel}><FileSpreadsheet size={16} />Import spreadsheet</button>
+              <Threads onChat={onChat} />
             </div>
 
             {/* Bottom user section */}

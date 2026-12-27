@@ -30,6 +30,8 @@ from redisdb.redis_main import RedisBasic
 from postgresdb.main_postgres import Postgres, _safe_db_name
 from postgresdb import member_access
 from agents.agent import Agent
+from agents.shortcuts import greeting
+from src.explorer import browse
 from agents.snapshots import SnapshotStore
 from src.billing import Billing, routes as billing_routes
 from src.email_auth import EmailAuth, routes as email_routes
@@ -86,7 +88,7 @@ server.add_middleware(
     allow_origins=cors_origins,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-    allow_headers=["Content-Type", "accesstoken", "refreshtoken", "Authorization", "Accept", "X-Procedure-Admin-Token", "X-Workspace-Id"],
+    allow_headers=["Content-Type", "accesstoken", "refreshtoken", "Authorization", "Accept", "X-Procedure-Admin-Token", "X-Workspace-Id", "X-Chat-Id"],
     expose_headers=["accesstoken", "refreshtoken"], 
 )
 
@@ -479,7 +481,7 @@ async def update_workspace_member_access(
         raise HTTPException(status_code=503, detail="Access could not be updated. Please try again.")
     if any(set(columns) - set(proposed.get(table, [])) for table, columns in previous.items()):
         try:
-            await run_in_threadpool(mongo_db.clearChatHistory, f"{member_id}:{workspace_id}")
+            await run_in_threadpool(mongo_db.purge_workspace_chats, f"{member_id}:{workspace_id}")
         except Exception:
             pass
     visible_access = proposed if actor["role"] == "owner" else {
@@ -512,7 +514,7 @@ async def remove_workspace_member(workspace_id: str, member_id: str, request: Re
     if not removed:
         raise HTTPException(status_code=409, detail="Member removal could not be completed.")
     try:
-        await run_in_threadpool(mongo_db.clearChatHistory, f"{member_id}:{workspace_id}")
+        await run_in_threadpool(mongo_db.purge_workspace_chats, f"{member_id}:{workspace_id}")
     except Exception:
         pass
     return {"status": 200, "message": "Member removed"}
@@ -586,66 +588,35 @@ async def accept_workspace_invitation(
 
 @billing.metered
 async def _prompt2query_handler(body: promptModel.PromptRequest, request: Request, verifiedObj: dict, progress=None) -> dict | falseRes.ErrRes:
-    """
-    Core handler (decorated separately so the decorator wraps cleanly).
-    Pipeline:
-      1. Resolve user identity from verified JWT payload.
-      2. Load chat history from Mongo.
-      3. Open user's sandboxed Postgres DB.
-      4. Run the single-call plan through deterministic SQL validation and read-only execution.
-      5. Persist both sides of the conversation to Mongo.
-      6. Return typed response.
-    """
+    """Serve direct requests first. Read model context only when planning is needed."""
     user_id = str(verifiedObj.get("user_id"))
     dbname = request.state.database_name
     conversation_id = request.state.conversation_id
-    if progress:
-        progress({"stage": "connect", "detail": "Opening your selected workspace database"})
+    reply = greeting(body.prompt)
+    if reply:
+        agent_res = trueRes.SuccessRes(status=200, message="Greeting", anotherValid={"type": "text", "response": reply})
+    else:
+        if progress:
+            progress({"stage": "connect", "detail": "Opening your workspace database"})
+        try:
+            user_db = _open_request_database(request, user_id)
+        except Exception:
+            return {"status": 503, "message": "Could not connect to the workspace database",
+                    "data": {"type": "text", "response": "Database connection failed. Please try again."}}
 
-    history_res = mongo_db.getChatHistory(user_id=conversation_id, limit=200)
-    chat_history: list[dict] = history_res.get("anotherValid") or []
-
-    try:
-        user_db = _open_request_database(request, user_id)
-    except Exception as e:
-        return falseRes.ErrRes(
-            status=500,
-            message=f"Could not connect to your sandbox database: {str(e)}",
-            anotherValid={"type": "text", "response": "Database connection failed. Please contact support."}
-        )
-
-    try:
-        agent_res  = llm_agent.execute_agent_query(
-            user_prompt=body.prompt,
-            postgres_client=user_db,
-            user_dbname=dbname,
-            chat_history=chat_history,
-            progress=progress,
-            user_id=conversation_id,
-            schema_name=_request_schema_name(request, user_id),
-        )
-    except Exception as e:
-        user_db.close()
-        error_msg = f"Agent error: {str(e)}"
-        mongo_db.appendChatMessage(
-            user_id=conversation_id,
-            role="user",
-            content=body.prompt,
-            response_obj={"type": "text", "response": body.prompt}
-        )
-        mongo_db.appendChatMessage(
-            user_id=conversation_id,
-            role="assistant",
-            content=error_msg,
-            response_obj={"type": "text", "response": error_msg}
-        )
-        return {
-            "status": 500,
-            "message": error_msg,
-            "data": {"type": "text", "response": error_msg}
-        }
-
-    user_db.close()
+        try:
+            agent_res = llm_agent.execute_agent_query(
+                user_prompt=body.prompt,
+                postgres_client=user_db,
+                user_dbname=dbname,
+                chat_history=lambda: mongo_db.chat_context(conversation_id),
+                progress=progress,
+                user_id=conversation_id,
+                schema_name=_request_schema_name(request, user_id),
+                selected_table=body.table,
+            )
+        finally:
+            user_db.close()
 
     typed_response = agent_res.anotherValid if agent_res.anotherValid else {"type": "text", "response": agent_res.message}
     validated_sql = typed_response.pop("_validated_sql", None) if isinstance(typed_response, dict) else None
@@ -662,6 +633,7 @@ async def _prompt2query_handler(body: promptModel.PromptRequest, request: Reques
         operation_data = typed_response.get("response", {})
         token = secrets.token_urlsafe(32)
         pending = {
+            "conversation_id": conversation_id,
             "user_id": user_id,
             "database": dbname,
             "sql": pending_sql,
@@ -679,31 +651,18 @@ async def _prompt2query_handler(body: promptModel.PromptRequest, request: Reques
         operation_data["details"] = pending_sql
         operation_data["requires_code"] = pending["requires_code"]
 
-    mongo_db.appendChatMessage(
-        user_id=conversation_id,
-        role="user",
-        content=body.prompt,
-        response_obj={"type": "text", "response": body.prompt}
-    )
-    mongo_db.appendChatMessage(
-        user_id=conversation_id,
-        role="assistant",
-        content=typed_response.get("starter") or (typed_response.get("response", "") if isinstance(typed_response.get("response"), str) else str(typed_response.get("response", ""))),
-        response_obj=typed_response
-    )
+    content = typed_response.get("response") if typed_response.get("type") == "text" else typed_response.get("starter")
+    try:
+        mongo_db.save_turns(conversation_id, [
+            {"role": "user", "content": body.prompt, "table": body.table,
+             "response": {"type": "text", "response": body.prompt}},
+            {"role": "assistant", "content": content or "", "response": typed_response},
+        ])
+    except Exception:
+        logging.warning("Unable to persist chat turn")
+        return {"status": agent_res.status, "message": agent_res.message, "data": typed_response, "saved": False}
 
-    if agent_res.status != 200:
-        return {
-            "status": agent_res.status,
-            "message": agent_res.message,
-            "data": typed_response
-        }
-
-    return {
-        "status": 200,
-        "message": "Query processed",
-        "data": typed_response
-    }
+    return {"status": agent_res.status, "message": agent_res.message, "data": typed_response}
 
 
 @server.post(
@@ -724,7 +683,7 @@ async def prompt2query(body: promptModel.PromptRequest, request: Request, verifi
 @authentication_decorator(access_token)
 async def prompt2query_stream(body: promptModel.PromptRequest, request: Request, verifiedObj: dict):
     loop = asyncio.get_running_loop()
-    events: asyncio.Queue[str] = asyncio.Queue()
+    events: asyncio.Queue[dict | None] = asyncio.Queue()
 
     def report(message: dict):
         loop.call_soon_threadsafe(events.put_nowait, message)
@@ -735,17 +694,16 @@ async def prompt2query_stream(body: promptModel.PromptRequest, request: Request,
         )
 
     task = asyncio.create_task(run_query())
+    task.add_done_callback(lambda _: events.put_nowait(None))
 
     async def stream():
-        while not task.done() or not events.empty():
-            try:
-                message = await asyncio.wait_for(events.get(), timeout=0.2)
-                yield f"event: progress\ndata: {json.dumps(message)}\n\n"
-            except asyncio.TimeoutError:
-                continue
+        while True:
+            message = await events.get()
+            if message is None:
+                break
+            yield f"event: progress\ndata: {json.dumps(message)}\n\n"
         try:
             result = task.result()
-            from fastapi.encoders import jsonable_encoder
             yield f"event: result\ndata: {json.dumps(jsonable_encoder(result))}\n\n"
         except HTTPException as exc:
             yield f"event: error\ndata: {json.dumps(exc.detail)}\n\n"
@@ -1025,7 +983,8 @@ async def request_operation_code(body: promptModel.OperationCodeRequest, request
         pending = redis_client.getPendingOperation(body.token)
     except Exception:
         return {"status": 503, "message": "Confirmation service is unavailable"}
-    if not pending or pending.get("user_id") != user_id or pending.get("database") != request.state.database_name:
+    if (not pending or pending.get("user_id") != user_id or pending.get("database") != request.state.database_name
+            or pending.get("conversation_id", request.state.conversation_id) != request.state.conversation_id):
         return {"status": 404, "message": "This change is no longer available"}
     if not pending.get("requires_code"):
         return {"status": 400, "message": "This change does not need an email code"}
@@ -1074,7 +1033,8 @@ async def confirm_operation(body: promptModel.ConfirmOperationRequest, request: 
         return {"status": 503, "message": "Confirmation service is unavailable"}
     if not pending:
         return {"status": 410, "message": "This confirmation has expired or was already used"}
-    if pending.get("user_id") != user_id or pending.get("database") != dbname:
+    if (pending.get("user_id") != user_id or pending.get("database") != dbname
+            or pending.get("conversation_id", request.state.conversation_id) != request.state.conversation_id):
         return {"status": 403, "message": "This confirmation does not belong to this account"}
     if pending.get("requires_code"):
         if not body.code:
@@ -1183,10 +1143,7 @@ async def confirm_operation(body: promptModel.ConfirmOperationRequest, request: 
         )
         if action in ("create_table", "create_view", "add_column", "drop_column", "drop_table", "drop_view"):
             redis_client.invalidateSchemaContext(dbname)
-        mongo_db.appendChatMessage(
-            user_id=request.state.conversation_id, role="assistant", content=message,
-            response_obj={"type": "text", "response": message}
-        )
+        mongo_db.record_confirmation(request.state.conversation_id, body.token, message)
         return {"status": 200, "message": "Operation confirmed", "data": {"type": "text", "response": message}}
     except ValueError as exc:
         return {"status": 403, "message": f"The operation failed deterministic validation: {str(exc)[:180]}"}
@@ -1264,22 +1221,60 @@ async def getDatabaseAudit(request: Request, verifiedObj: dict):
             admin_db.close()
 
 
+def _browse(request: Request, uid: str, table=None, **options):
+    db = _open_request_database(request, uid)
+    try:
+        return {"status": 200, "data": browse(db, _request_schema_name(request, uid), table, **options)}
+    except PostgresError:
+        raise HTTPException(503, "Could not read this table. Refresh or narrow the search.")
+    finally:
+        db.close()
+
+
+@server.get("/tables")
+@authentication_decorator(access_token)
+async def tables(request: Request, verifiedObj: dict):
+    return await run_in_threadpool(_browse, request, str(verifiedObj["user_id"]))
+
+
+@server.post("/tables/preview")
+@authentication_decorator(access_token)
+async def preview(body: promptModel.TablePreview, request: Request, verifiedObj: dict):
+    return await run_in_threadpool(_browse, request, str(verifiedObj["user_id"]), **body.model_dump())
+
+
+@server.get("/chats")
+@authentication_decorator(access_token)
+async def chats(request: Request, verifiedObj: dict):
+    data = await run_in_threadpool(mongo_db.list_chats, request.state.chat_scope)
+    return {"status": 200, "data": data}
+
+
+@server.put("/chat-history")
+@authentication_decorator(access_token)
+async def rename_chat(body: promptModel.ChatTitle, request: Request, verifiedObj: dict):
+    title = body.title.strip()
+    if not title:
+        raise HTTPException(400, "Enter a chat name.")
+    result = await run_in_threadpool(mongo_db.chat_collection.update_one,
+                                     {"user_id": request.state.conversation_id}, {"$set": {"title": title}})
+    if not result.matched_count:
+        raise HTTPException(404, "Chat not found.")
+    return {"status": 200}
+
+
 @server.get("/chat-history")
 @authentication_decorator(access_token)
-async def getChatHistory(request: Request, verifiedObj: dict):
-    """Returns the authenticated user's full chat history."""
-    user_id = request.state.conversation_id
-    res     = mongo_db.getChatHistory(user_id=user_id, limit=50)
-    return res
+async def getChatHistory(request: Request, verifiedObj: dict, limit: int = 50):
+    if not 1 <= limit <= 200:
+        raise HTTPException(400, "History limit must be between 1 and 200.")
+    return await run_in_threadpool(mongo_db.getChatHistory, request.state.conversation_id, limit)
 
 
 @server.delete("/chat-history")
 @authentication_decorator(access_token)
 async def clearChatHistory(request: Request, verifiedObj: dict):
-    """Clears the authenticated user's chat history."""
-    user_id = request.state.conversation_id
-    res     = mongo_db.clearChatHistory(user_id=user_id)
-    return res
+    return await run_in_threadpool(mongo_db.clearChatHistory, request.state.conversation_id)
 
 
 @server.post("/upload-excel")

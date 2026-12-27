@@ -3,7 +3,20 @@ from typing import Annotated, Any, Literal
 
 
 class PromptRequest(BaseModel):
+    table: Annotated[str | None, Field(min_length=1, max_length=63)] = None
     prompt: Annotated[str, Field(description="Natural language query from the user", min_length=1)]
+
+
+class ChatTitle(BaseModel):
+    title: Annotated[str, Field(min_length=1, max_length=100)]
+
+
+class TablePreview(BaseModel):
+    table: Annotated[str, Field(min_length=1, max_length=63)]
+    offset: Annotated[int, Field(ge=0, le=10000000)] = 0
+    sort: Annotated[str | None, Field(max_length=63)] = None
+    descending: bool = False
+    search: Annotated[str, Field(max_length=120)] = ""
 
 
 class DataSummaryRequest(BaseModel):

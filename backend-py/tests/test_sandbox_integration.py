@@ -171,6 +171,31 @@ def test_full_sandbox_flow(monkeypatch):
             json={"tables": {"shared_notes": ["note"]}},
         )
         assert assigned.status_code == 200 and assigned.json()["status"] == 200, assigned.text
+        catalog = client.get("/tables", headers=teammate_team_headers).json()["data"]
+        assert [(t["name"], t["kind"]) for t in catalog] == [("shared_notes", "view")]
+        assert [c["name"] for c in catalog[0]["columns"]] == ["note"]
+        assert client.get("/tables", headers=team_headers).json()["data"][0]["columns"][0]["primary"]
+        for preview, expected in [
+            ({"table": "shared_notes", "sort": "note", "search": "test"}, 200),
+            ({"table": "shared_notes", "sort": "private_note"}, 400),
+            ({"table": "public.shared_notes"}, 404), ({"table": "row_audit"}, 404),
+            ({"table": "shared_notes", "offset": -1}, 422),
+        ]:
+            assert client.post("/tables/preview", headers=teammate_team_headers, json=preview).status_code == expected
+        first = {**teammate_team_headers, "X-Chat-Id": "a"*32}
+        other = {**teammate_team_headers, "X-Chat-Id": "b"*32}
+        assert client.get("/chats", headers={**first, "X-Chat-Id": "a#b"}).status_code == 400
+        with monkeypatch.context() as mock:
+            mock.setattr(main.billing, "enabled", False)
+            for target, text in [(first, "hello"), (other, "show my tables")]:
+                assert client.post("/prompt2query", headers=target, json={"prompt": text}).json()["status"] == 200
+        assert client.put("/chat-history", headers=other, json={"title": "Notes"}).status_code == 200
+        assert len(client.get("/chats", headers=first).json()["data"]) == 2
+        assert client.get("/chat-history", headers=first).json()["anotherValid"][0]["content"] == "hello"
+        for unrelated in [team_headers, teammate_headers]:
+            assert client.get("/chat-history", headers={**unrelated, "X-Chat-Id":"a"*32}).json()["anotherValid"] == []
+        assert client.delete("/chat-history", headers=first).status_code == 200
+        assert [t["title"] for t in client.get("/chats", headers=other).json()["data"]] == ["Notes"]
         member_db = main.member_access.open_member_database(
             team_dbname, second_user_id, main.postgres_role_secret,
             main.postgres_host, main.postgres_port,
@@ -510,6 +535,24 @@ def test_full_sandbox_flow(monkeypatch):
         audit = client.get("/database-audit", headers=headers)
         assert audit.status_code == 200, audit.text
         assert any(row["operation"] == "INSERT" for row in audit.json()["data"]["row_changes"])
+        sample = client.post("/tables/preview", headers=headers, json={
+            "table": "sales", "search": "west", "sort": "revenue", "descending": True
+        })
+        assert sample.status_code == 200
+        assert [row[-1] for row in sample.json()["data"]["rows"]] == ["999", "150", "100"]
+        tracker = {**headers, "X-Chat-Id": "f"*32}
+        review = client.post("/prompt2query", headers=tracker, json={"prompt": "help me track my todos"})
+        token = review.json()["data"]["response"]["token"]
+        assert client.post("/confirm-operation", headers=headers, json={"token":token}).json()["status"] == 403
+        assert client.post("/confirm-operation", headers=tracker, json={"token":token}).json()["status"] == 200
+        history = client.get("/chat-history", headers=tracker).json()["anotherValid"]
+        assert history[-1]["response"]["type"] == "text" and token not in str(history)
+        assert client.get("/chat-history?limit=1", headers=tracker).json()["more"]
+        counted = client.post("/prompt2query", headers=tracker, json={"prompt": "count rows", "table":"todos"})
+        assert counted.json()["data"]["response"]["rows"] == [[0]]
+        context = main.mongo_db.chat_context(user_id+"#"+"f"*32)
+        assert len(context) == 2 and context[-1]["content"] == "[Table todos] count rows"
+        assert client.delete("/chat-history", headers=tracker).json()["status"] == 200
 
         draft = client.post("/procedure-proposals", headers=headers, json={
             "name": "quarterly_revenue",

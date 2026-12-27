@@ -26,6 +26,16 @@
 
 ---
 
+## Working with tables and chats
+
+Open **Tables** to see the tables and views available to your workspace role. Search names or columns, zoom the map and follow declared foreign keys. Open a table to page through its rows, sort a column, search across rows or download the current preview page as CSV. Long values are shortened in the preview and block export of that page.
+
+Use **Show chat** to continue your current conversation beside the table. On a narrow screen, switch between the two views. The table name above the composer tells you which schema Qurate will use. Clear it or choose **Full chat** to work across tables again. Previews use a read-only database connection and send no rows to the planner.
+
+**New Chat** starts a separate conversation. The first question saves it in MongoDB. Search titles in the sidebar and use the edit button to rename or delete one chat. Each chat retains up to 200 messages and opens the latest 30 first. Older personal and owner history appears as **Earlier conversation**. Member chats are scoped to their assigned access. A change in access can hide previous conversations.
+
+Greetings, listing tables, straightforward row counts and previews, and basic requests like “help me track my todos” can bypass model planning. Database changes still require validation and confirmation. For other prompts, the planner receives the relevant schema and user questions from this chat. When diagnosing latency, compare the stream's connection, schema, planning, validation and execution events.
+
 ## 🎯 Overview
 
 Qurate is a full-stack AI platform that bridges the gap between natural language and SQL. Built for analysts, developers, and non-technical users alike, it provides:
@@ -300,8 +310,12 @@ Qurate/
 | `POST` | `/billing/portal` | Open the current user's subscription portal |
 | `POST` | `/billing/sync` | Recheck this account directly with Dodo |
 | `POST` | `/prompt2query` | Send natural language → get text/table/graph |
-| `GET` | `/chat-history` | Retrieve conversation history |
-| `DELETE` | `/chat-history` | Clear conversation history |
+| `GET` | `/chats` | List titles, IDs and activity for the current user and workspace |
+| `GET` | `/chat-history?limit=30` | Read messages with `X-Chat-Id` (32 lowercase hexadecimal characters or `legacy`) |
+| `PUT` | `/chat-history` | Rename one chat with a JSON `title` |
+| `DELETE` | `/chat-history` | Delete one chat and its conversation vectors |
+| `GET` | `/tables` | List visible sources, columns and declared relationships |
+| `POST` | `/tables/preview` | Browse a table using `table`, `search`, `sort`, `descending` and `offset` |
 | `POST` | `/upload-excel` | Upload `.xlsx`/`.csv` to create a DB table |
 | `GET` | `/workspaces/{id}/access-options` | List tables and columns the owner/admin may grant |
 | `PUT` | `/workspaces/{id}/members/{user_id}/access` | Replace a lower-level member's table/column assignments |

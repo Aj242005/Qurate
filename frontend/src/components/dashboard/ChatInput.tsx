@@ -106,7 +106,7 @@ export default function ChatInput({ onUploadExcel }: ChatInputProps) {
   const currentLanguage = LANGUAGES.find((lang) => lang.code === voiceLanguage)?.label || voiceLanguage;
 
   return (
-    <div className="relative border-t border-[var(--border)] bg-[var(--background)] p-4">
+    <div className="composer relative border-t border-[var(--border)] bg-[var(--background)] p-4">
       <AnimatePresence>
         {showLangPicker && (
           <motion.div

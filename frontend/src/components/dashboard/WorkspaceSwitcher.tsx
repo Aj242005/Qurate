@@ -1,9 +1,9 @@
 import { useEffect, useState } from 'react';
-import { useDispatch, useSelector } from 'react-redux';
+import { useSelector } from 'react-redux';
 import { Check, Copy, Plus, Users, X } from 'lucide-react';
 import { apiFetch, getActiveWorkspaceId, setActiveWorkspaceId } from '@/lib/api';
-import { clearMessages, fetchChatHistory } from '@/store/chatSlice';
-import type { AppDispatch, RootState } from '@/store/store';
+
+import type { RootState } from '@/store/store';
 import MemberAccessEditor, { type MemberAccess } from './MemberAccessEditor';
 
 type Member = { user_id: string; email: string; role: 'owner' | 'admin' | 'member'; access?: MemberAccess };
@@ -11,7 +11,7 @@ type Workspace = { workspace_id: string; name: string; members: Member[] };
 type Envelope<T> = { status: number; data?: T; detail?: string };
 
 export default function WorkspaceSwitcher() {
-  const dispatch = useDispatch<AppDispatch>();
+
   const user = useSelector((s: RootState) => s.auth.user);
   const queryRunning = useSelector((s: RootState) => s.chat.isLoading);
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
@@ -35,12 +35,10 @@ export default function WorkspaceSwitcher() {
       if (selected && !res.data.data.some((item) => item.workspace_id === selected)) {
         setActiveWorkspaceId('');
         setActiveId('');
-        dispatch(clearMessages());
-        dispatch(fetchChatHistory());
       }
     }).catch(() => { if (mounted) setError('Workspaces could not be loaded.'); });
     return () => { mounted = false; };
-  }, [dispatch]);
+  }, []);
 
   const active = workspaces.find((item) => item.workspace_id === activeId);
   const role = active?.members.find((member) => member.user_id === user?.user_id)?.role;
@@ -52,8 +50,6 @@ export default function WorkspaceSwitcher() {
     setActiveId(id);
     setAccessMemberId('');
     setInviteRole('member');
-    dispatch(clearMessages());
-    dispatch(fetchChatHistory());
   }
 
   async function createWorkspace(event: React.FormEvent) {

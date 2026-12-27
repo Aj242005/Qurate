@@ -4,7 +4,7 @@ import { motion } from 'motion/react';
 import { Check, Database, FileSpreadsheet, LoaderCircle, Sparkles } from 'lucide-react';
 import type { RootState } from '@/store/store';
 import type { AppDispatch } from '@/store/store';
-import { sendPrompt } from '@/store/chatSlice';
+import { loadEarlier, sendPrompt } from '@/store/chatSlice';
 import type { QueryProgress } from '@/lib/api';
 import TextMessage from './TextMessage';
 import TableMessage from './TableMessage';
@@ -38,15 +38,25 @@ function QueryActivity({ steps }: { steps: QueryProgress[] }) {
   </div>;
 }
 
-export default function ChatArea({ onUploadExcel }: { onUploadExcel: () => void }) {
-  const { messages, isLoading, progress } = useSelector((s: RootState) => s.chat);
+export default function ChatArea({ onUploadExcel, compact, onExplore }: { onUploadExcel: () => void; compact: boolean; onExplore: () => void }) {
+  const { messages, isLoading, progress, table, error, activeId, hasEarlier, loadingEarlier, earlierError } = useSelector((s: RootState) => s.chat);
   const dispatch = useDispatch<AppDispatch>();
   const user = useSelector((s: RootState) => s.auth.user);
   const bottomRef = useRef<HTMLDivElement>(null);
+  const latestId = messages.at(-1)?.id;
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages, isLoading]);
+    bottomRef.current?.scrollIntoView({ behavior: 'instant' });
+  }, [latestId, isLoading, compact]);
+
+  if (compact && !messages.length && !isLoading) return <div className="explorer-state">
+    <h2>{table ? 'Ask about ' + table : 'Ask about your data'}</h2>
+    <p>{table ? 'This table is selected for your next question.' : 'Open a table on the map to ask about its rows, or ask a question across tables.'}</p>
+    {table && <>
+      <button onClick={() => dispatch(sendPrompt('Count rows'))}>Count rows</button>
+      <button onClick={() => dispatch(sendPrompt('Preview'))}>Preview rows</button>
+    </>}
+  </div>;
 
   // Empty state
   if (messages.length === 0 && !isLoading) {
@@ -58,7 +68,6 @@ export default function ChatArea({ onUploadExcel }: { onUploadExcel: () => void 
           transition={{ duration: 0.5 }}
           className="my-auto w-full max-w-2xl text-center"
         >
-          <div className="mb-4 font-mono text-xs uppercase tracking-[.06em] text-[var(--muted-foreground)]">Your workspace</div>
           <h2 className="text-3xl leading-tight tracking-[-.04em] wrap-anywhere md:text-5xl">
             What do you want to <em className="text-[1.14em] [font-family:var(--type-italic)]">find out</em>{user?.name ? `, ${user.name.split(' ')[0]}` : ''}?
           </h2>
@@ -68,7 +77,7 @@ export default function ChatArea({ onUploadExcel }: { onUploadExcel: () => void 
 
           <div className="mt-7 grid gap-3 text-left sm:grid-cols-3">
             {[
-              { icon: Database, text: 'Show my tables', action: () => dispatch(sendPrompt('Show all tables in my database')) },
+              { icon: Database, text: 'Explore tables', action: onExplore },
               { icon: FileSpreadsheet, text: 'Import a spreadsheet', action: onUploadExcel },
               { icon: Sparkles, text: 'Create a tasks table', action: () => dispatch(sendPrompt('Create a tasks table with an id, task description, completion status, due date, and priority')) },
             ].map((suggestion) => (
@@ -91,11 +100,20 @@ export default function ChatArea({ onUploadExcel }: { onUploadExcel: () => void 
   }
 
   return (
-    <div className="flex flex-1 flex-col overflow-y-auto px-4 py-6 md:px-8">
+    <div className="message-list flex min-h-0 flex-1 flex-col overflow-y-auto px-4 py-6 md:px-8">
       <div className="mx-auto w-full max-w-3xl space-y-4">
+        {hasEarlier && <div className="text-center text-sm">
+          <button type="button" className="min-h-10 underline" disabled={loadingEarlier || isLoading}
+            onClick={() => dispatch(loadEarlier(activeId))}>
+            {loadingEarlier ? 'Loading earlier messages…' : earlierError ? 'Retry loading earlier messages' : 'Show earlier messages'}
+          </button>
+        </div>}
         {messages.map((msg) => {
           if (msg.role === 'user') {
-            return <TextMessage key={msg.id} content={msg.content} role="user" />;
+            return <div key={msg.id}>
+              {msg.table && <p className="mb-1 truncate text-right text-xs text-[var(--muted-foreground)]">Table · {msg.table}</p>}
+              <TextMessage content={msg.content} role="user" />
+            </div>;
           }
 
           // Assistant messages — render based on type
@@ -140,6 +158,7 @@ export default function ChatArea({ onUploadExcel }: { onUploadExcel: () => void 
           </motion.div>
         )}
 
+        {error && <div role="alert" className="text-sm">{error} <button className="underline" onClick={() => dispatch(sendPrompt(messages.at(-1)!.content))}>Try again</button></div>}
         <div ref={bottomRef} />
       </div>
     </div>

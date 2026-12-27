@@ -1,3 +1,5 @@
+import { useSelector } from 'react-redux';
+import type { RootState } from '@/store/store';
 import { useState } from 'react';
 import { AlertTriangle } from 'lucide-react';
 import { apiConfirmOperation, apiRequestOperationCode } from '@/lib/api';
@@ -13,6 +15,7 @@ interface ConfirmationData {
 }
 
 export default function ConfirmationMessage({ data }: { data: ConfirmationData }) {
+  const chatId = useSelector((s: RootState) => s.chat.activeId);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
   const [finished, setFinished] = useState(false);
@@ -22,7 +25,7 @@ export default function ConfirmationMessage({ data }: { data: ConfirmationData }
   const requestCode = async () => {
     setBusy(true);
     try {
-      const result = await apiRequestOperationCode(data.token);
+      const result = await apiRequestOperationCode(chatId, data.token);
       setNotice(result.data.message);
       setCodeRequested(result.data.status === 200);
     } catch {
@@ -35,11 +38,12 @@ export default function ConfirmationMessage({ data }: { data: ConfirmationData }
   const confirm = async () => {
     setBusy(true);
     try {
-      const result = await apiConfirmOperation(data.token, data.requires_code ? code : undefined);
+      const result = await apiConfirmOperation(chatId, data.token, data.requires_code ? code : undefined);
       setNotice(result.data.status === 200
         ? result.data.data?.response || result.data.message
         : result.data.message);
       setFinished(result.data.status === 200);
+      if (result.data.status === 200) window.dispatchEvent(new Event('qurate:data-changed'));
       if (result.data.status !== 200) setCode('');
     } catch {
       setNotice('Could not confirm this change. Please try again.');

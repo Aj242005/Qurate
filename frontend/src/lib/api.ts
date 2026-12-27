@@ -194,6 +194,7 @@ export interface ApiResponse {
 }
 
 export interface PromptResponse {
+  saved?: boolean;
   status: number;
   message: string;
   data: {
@@ -258,11 +259,18 @@ export async function apiSignUp(payload: SignUpPayload) {
 
 export type QueryProgress = { stage: string; detail: string };
 
-export async function apiPrompt(prompt: string, onProgress?: (message: QueryProgress) => void) {
+export interface ChatThread { id: string; title: string; updated: string }
+
+export function chatHeaders(id: string) {
+  return { 'X-Chat-Id': id };
+}
+
+export async function apiPrompt(prompt: string, id: string, table: string | undefined, onProgress: (message: QueryProgress) => void) {
+  const scope = { ...workspaceHeaders('/prompt2query/stream'), ...chatHeaders(id) };
   const fetchStream = () => fetch(apiUrl('/prompt2query/stream'), {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', accesstoken: getTokens().accessToken, ...workspaceHeaders('/prompt2query/stream') },
-    body: JSON.stringify({ prompt }),
+    headers: { 'Content-Type': 'application/json', accesstoken: getTokens().accessToken, ...scope },
+    body: JSON.stringify({ prompt, table }),
   });
   let res = await fetchStream();
   if (res.status === 410) {
@@ -317,16 +325,16 @@ export async function apiSummarizeResult(type: 'table' | 'graph', starter: strin
   );
 }
 
-export async function apiConfirmOperation(token: string, code?: string) {
+export async function apiConfirmOperation(id: string, token: string, code?: string) {
   return apiFetch<{ status: number; message: string; data?: { type: 'text'; response: string } }>(
     '/confirm-operation',
-    { method: 'POST', body: { token, code } },
+    { method: 'POST', headers: chatHeaders(id), body: { token, code } },
   );
 }
 
-export async function apiRequestOperationCode(token: string) {
+export async function apiRequestOperationCode(id: string, token: string) {
   return apiFetch<{ status: number; message: string }>(
-    '/operation-code', { method: 'POST', body: { token } },
+    '/operation-code', { method: 'POST', headers: chatHeaders(id), body: { token } },
   );
 }
 
@@ -351,14 +359,14 @@ export async function apiGetDashboard(id: string) {
   return apiFetch<{ status: number; message?: string; data?: SavedDashboardResult }>(`/dashboards/${encodeURIComponent(id)}`);
 }
 
-export async function apiChatHistory() {
-  return apiFetch<{ status: number; message: string; anotherValid: ChatHistoryItem[] }>(
-    '/chat-history'
+export async function apiChatHistory(id: string, limit = 30) {
+  return apiFetch<{ status: number; message: string; anotherValid: ChatHistoryItem[]; more?: boolean }>(
+    '/chat-history?limit=' + limit, { headers: chatHeaders(id) }
   );
 }
 
-export async function apiClearHistory() {
-  return apiFetch<ApiResponse>('/chat-history', { method: 'DELETE' });
+export async function apiClearHistory(id: string) {
+  return apiFetch<ApiResponse>('/chat-history', { method: 'DELETE', headers: chatHeaders(id) });
 }
 
 export async function apiUploadExcel(file: File) {

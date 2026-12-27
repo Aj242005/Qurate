@@ -3,6 +3,7 @@ from pymongo.errors import DuplicateKeyError
 from models import userModel
 import datetime
 import hashlib
+import re
 import os
 
 
@@ -13,6 +14,8 @@ class MongoDB:
         self.collection = self.database["user"]
         self.collection.create_index("email", unique=True)
         self.chat_collection = self.database["chat_history"]
+        self.chat_collection.create_index("scope", sparse=True)
+        self.chat_collection.create_index("user_id")
         self.schema_vector_collection = self.database["schema_vectors"]
         self.conversation_vector_collection = self.database["conversation_vectors"]
         self.procedure_proposal_collection = self.database["procedure_proposals"]
@@ -172,45 +175,64 @@ class MongoDB:
                 "message": f"Internal server error at update data onto the cloud for id : {user_id}",
                 "anotherValid": str(e)
             }
-    def appendChatMessage(self, user_id: str, role: str, content: str, response_obj: dict) -> dict:
-        """
-        Appends one turn to the user's chat history.
-        role: "user" | "assistant"
-        content: the raw user prompt or assistant text summary
-        response_obj: the full typed response dict {"type":..., "response":...}
-        """
+    def list_chats(self, scope: str) -> list[dict]:
+        return list(self.chat_collection.aggregate([
+            {"$match": {"$or": [{"scope": scope}, {"user_id": scope}], "history.0": {"$exists": True}}},
+            {"$project": {
+                "_id": 0, "id": {"$ifNull": ["$chat_id", "legacy"]},
+                "title": {"$ifNull": ["$title", "Earlier conversation"]},
+                "updated": {"$arrayElemAt": ["$history.timestamp", -1]},
+            }},
+            {"$sort": {"updated": -1}},
+        ]))
+
+    def chat_context(self, user_id: str) -> list[dict]:
+        # Keep returned data, SQL and approval tokens out of retrieval.
+        docs = self.chat_collection.aggregate([
+            {"$match": {"user_id": user_id}},
+            {"$project": {"history": {"$filter": {
+                "input": "$history", "as": "turn", "cond": {"$eq": ["$$turn.role", "user"]},
+            }}}},
+            {"$project": {"history.role": 1, "history.timestamp": 1, "history.content": 1, "history.table": 1}},
+        ])
+        turns = next(docs, {}).get("history", [])
+        for turn in turns:
+            if turn.get("table"):
+                turn["content"] = f"[Table {turn['table']}] {turn['content']}"
+        return turns
+
+    def save_turns(self, user_id: str, turns: list[dict]) -> None:
+        scope, _, chat_id = user_id.partition("#")
+        title = next((turn["content"] for turn in turns if turn["role"] == "user"), "Earlier conversation")
+        now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        self.chat_collection.update_one(
+            {"user_id": user_id},
+            {"$setOnInsert": {"scope": scope, "chat_id": chat_id or "legacy",
+                              "title": " ".join(title.split())[:80]},
+             "$push": {"history": {"$each": [dict(turn, timestamp=now) for turn in turns], "$slice": -200}}},
+            upsert=True,
+        )
+
+    def record_confirmation(self, user_id: str, token: str, message: str) -> None:
+        """Replace a consumed review so reopening the thread cannot offer it again."""
+        turn = {"role": "assistant", "content": message,
+                "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                "response": {"type": "text", "response": message}}
         try:
-            turn = {
-                "role": role,
-                "content": content,
-                "response": response_obj,
-                "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat()
-            }
-            result = self.chat_collection.update_one(
-                {"user_id": user_id},
-                {
-                    "$push": {"history": {"$each": [turn], "$slice": -200}},
-                    "$setOnInsert": {"user_id": user_id}
-                },
-                upsert=True
+            self.chat_collection.update_one(
+                {"user_id": user_id, "history.response.response.token": token},
+                {"$set": {"history.$": turn}},
             )
-            return {
-                "status": 201,
-                "message": "Chat turn appended",
-                "anotherValid": {"modified": result.modified_count}
-            }
-        except Exception as e:
-            return {
-                "status": 504,
-                "message": "Error appending chat message",
-                "anotherValid": str(e)
-            }
+        except Exception:
+            # The transaction is already committed. A history failure must never suggest retrying it.
+            import logging
+            logging.warning("Could not save the confirmation receipt")
 
     def getChatHistory(self, user_id: str, limit: int = 20) -> dict:
         """Returns the last `limit` turns for a user."""
         try:
             doc = self.chat_collection.find_one(
-                {"user_id": user_id}, {"history": {"$slice": -limit}}
+                {"user_id": user_id}, {"history": {"$slice": -(limit + 1)}}
             )
             if not doc:
                 return {"status": 200, "message": "No history yet", "anotherValid": []}
@@ -218,6 +240,7 @@ class MongoDB:
             return {
                 "status": 200,
                 "message": "Chat history retrieved",
+                "more": len(history) > limit,
                 "anotherValid": history[-limit:]
             }
         except Exception as e:
@@ -227,12 +250,15 @@ class MongoDB:
                 "anotherValid": str(e)
             }
 
+    def purge_workspace_chats(self, scope: str) -> None:
+        # Match only this member and workspace, including all previous grant scopes.
+        selector = {"user_id": {"$regex": "^" + re.escape(scope) + r"(?:$|[:#])"}}
+        self.chat_collection.delete_many(selector)
+        self.conversation_vector_collection.delete_many(selector)
+
     def clearChatHistory(self, user_id: str) -> dict:
         try:
-            self.chat_collection.update_one(
-                {"user_id": user_id},
-                {"$set": {"history": []}}
-            )
+            self.chat_collection.delete_one({"user_id": user_id})
             self.conversation_vector_collection.delete_many({"user_id": user_id})
             return {"status": 200, "message": "Chat history cleared", "anotherValid": None}
         except Exception as e:

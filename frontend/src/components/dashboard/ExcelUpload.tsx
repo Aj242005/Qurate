@@ -36,6 +36,7 @@ export default function ExcelUpload({ isOpen, onClose }: ExcelUploadProps) {
     setResult(null);
     try {
       const res = await apiUploadExcel(file);
+      if ([200, 201].includes(res.data.status)) window.dispatchEvent(new Event('qurate:data-changed'));
       setResult({
         success: res.data.status === 201 || res.data.status === 200,
         message: res.data.message || 'Upload complete',

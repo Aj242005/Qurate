@@ -1,0 +1,164 @@
+.workspace-shell {
+  color: var(--foreground);
+  --line: 1px solid var(--border);
+  --hint: var(--muted-foreground);
+  --ink: var(--primary-hover);
+}
+.workspace-shell :is(button, input, select, [tabindex]):focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+}
+.workspace-shell :is(button, select):disabled { opacity: .55; cursor: not-allowed }
+.workspace-shell :is(button, select):enabled { cursor: pointer }
+.workspace-nav .nav-link, .thread-row, .thread-search, .threads form {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  border-radius: var(--radius);
+  color: var(--hint);
+  font-size: .875rem;
+}
+.workspace-nav .nav-link { gap: 10px; min-height: 40px; padding: 0 16px }
+.workspace-nav .nav-link:hover, .workspace-nav [aria-pressed=true], .thread-row:hover, .thread-row[data-active=true] {
+  background: var(--accent);
+  color: var(--foreground);
+}
+.threads { margin-top: 18px; border-top: var(--line); padding-top: 17px }
+.threads h2 { font-weight: 600; font-size: .875rem; padding: 0 10px 10px }
+.threads p { color: var(--hint); font-size: .8125rem; line-height: 1.5; padding: 4px 10px }
+.thread-search, .threads form { padding-left: 10px; gap: 7px; background: var(--card); border: var(--line); margin-bottom: 8px }
+.threads form { gap: 0 }
+.threads input { width: 100%; min-width: 0; min-height: 34px; font-size: .8125rem; color: var(--foreground) }
+.thread-search input::placeholder, .explore-tools input::placeholder { color: var(--hint); opacity: 1 }
+.threads button { flex-shrink: 0; min-width: 30px; height: 38px; display: flex; align-items: center; justify-content: center; border-radius: var(--radius) }
+.threads button:hover { color: var(--ink); background: var(--accent) }
+.thread-row button:first-child { flex: 1; min-width: 0; padding-left: 10px; gap: 9px; justify-content: start; font-size: .8125rem }
+.workspace-shell svg { flex-shrink: 0 }
+.thread-row span, .work-bar h1, .chat-title strong, .schema-map article strong, .schema-field :is(span, code), .chat-source span {
+  min-width: 0;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.thread-row[data-active=true] span { font-weight: 550 }
+.work-bar, .chat-title, .map-nav, .explore-tools, .table-explorer footer, .chat-source {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  border-bottom: var(--line);
+  background: var(--card);
+  padding: 10px 16px;
+  font-size: .875rem;
+}
+.work-bar { min-height: 65px }
+.work-bar h1 { font-weight: 600; font-size: 1rem; letter-spacing: -.025em; flex: 1 }
+.workspace-shell :is(.work-bar,.table-explorer,.chat-title,.chat-source,.explorer-state) button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  gap: 7px;
+  padding: 0 10px;
+  min-height: 34px;
+  border-radius: var(--radius);
+  color: var(--hint);
+  font-size: .8125rem;
+  font-weight: 500;
+}
+.workspace-shell :is(.work-bar,.table-explorer,.chat-title,.chat-source,.explorer-state) button:is(:hover:enabled,[aria-pressed=true]) {
+  background: var(--accent);
+  color: var(--ink);
+}
+.work-bar button:first-of-type:last-of-type, .explorer-state button { border: var(--line) }
+.work-body { display: flex; flex: 1; min-height: 0; position: relative; overflow: hidden }
+.chat-panel, .table-explorer { display: flex; flex-direction: column; flex: 1; min-width: 0; background: var(--background); overflow: hidden }
+.work-body[data-exploring=true] .chat-panel {
+  flex: 0 0 clamp(340px, 31vw, 490px);
+  border-left: var(--line);
+}
+.work-body[data-exploring=true][data-chat=false] .chat-panel { display: none }
+.chat-title { min-height: 60px; gap: 10px }
+.chat-title strong { flex: 1; font-weight: 550 }
+.chat-source { padding: 4px 14px; border-top: var(--line); border-bottom: 0; background: var(--secondary); font-size: .8125rem; color: var(--ink) }
+.chat-source button { margin-left: auto }
+.message-list > div { min-width: 0 }
+.work-body[data-exploring=true] .message-list { padding: 16px 12px }
+.composer { container-type: inline-size }
+@container (max-width: 505px) {
+  .composer > .flex { flex-wrap: wrap; align-items: center; gap: 6px; justify-content: space-between }
+  .composer textarea { order: -1; flex-basis: 100% }
+  .composer > .flex > .flex { padding-bottom: 0 }
+}
+.map-nav { min-height: 60px }
+.map-nav select, .explore-tools label { display: flex; align-items: center; gap: 8px; padding: 0 10px; min-width: 0; min-height: 36px; border: var(--line); border-radius: var(--radius); font-size: .8125rem; background: var(--card) }
+.map-nav select { flex: 1; max-width: 310px }
+.map-nav > button:last-child { margin-left: auto }
+.explore-tools { justify-content: space-between; padding-block: 9px }
+.explore-tools label { flex: 1; max-width: 320px; color: var(--hint); padding-right: 2px }
+.explore-tools input { width: 100%; min-width: 0; color: var(--foreground); height: 32px }
+.map-zoom, .table-explorer footer > div { display: flex; align-items: center; font-variant-numeric: tabular-nums }
+.table-explorer .map-zoom button { padding: 0 6px; min-width: 32px }
+.schema-map, .row-grid { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain }
+.schema-map {
+  background: radial-gradient(circle at 1px 1px, var(--input) .85px, transparent 1px) 0 0 / 18px 18px;
+  cursor: grab;
+}
+.schema-map:active { cursor: grabbing }
+.map-links { fill: none; stroke: var(--ring); stroke-width: 1.5; pointer-events: none }
+.schema-map article {
+  position: absolute;
+  border: 1px solid var(--input);
+  background: var(--card);
+  border-radius: 8px;
+  cursor: default;
+  overflow: hidden;
+  box-shadow: 0 4px 12px -7px #07162b45;
+}
+.schema-map article:focus-within, .schema-map article:hover { border-color: var(--ring) }
+.table-explorer article > button:first-child {
+  background: var(--secondary);
+  color: var(--ink);
+  width: 100%;
+  border-radius: 0;
+  height: 48px;
+  gap: 9px;
+  padding: 0 13px;
+  text-align: left;
+}
+.schema-map article strong { flex: 1; font-size: .9rem; font-weight: 600 }
+.schema-map article small { color: var(--hint); font-size: .7rem }
+.schema-field { display: flex; padding: 0 14px; height: 31px; align-items: center; gap: 7px; font-size: .8125rem; border-top: var(--line) }
+.schema-field > :first-child { width: 13px; color: var(--ink) }
+.schema-field span:nth-child(2) { flex: 1 }
+.schema-field code { max-width: 45%; font-size: .6875rem; color: var(--hint); font-family: var(--type-mono) }
+.table-explorer .schema-field button { min-height: 26px; color: var(--ink); padding: 4px 7px }
+.table-explorer footer { min-height: 45px; background: var(--card); border-top: var(--line); border-bottom: none; justify-content: space-between; font-size: .75rem; color: var(--hint); font-variant-numeric: tabular-nums }
+.row-grid { background: var(--card); font-size: .8125rem }
+.row-grid table { width: 100%; white-space: nowrap; text-align: left; font-variant-numeric: tabular-nums; border-collapse: separate; border-spacing: 0 }
+.row-grid th { position: sticky; top: 0; background: var(--secondary) }
+.row-grid :is(th,td) { height: 40px; border-right: var(--line); border-bottom: var(--line) }
+.table-explorer .row-grid th button { width: 100%; justify-content: space-between; color: var(--foreground); font-weight: 600 }
+.row-grid td { padding-inline: 10px; max-width: 340px; overflow: hidden; text-overflow: ellipsis }
+.row-grid td i { color: var(--hint); font-size: .75rem }
+.row-grid tr:hover { background: var(--background) }
+.explorer-state { display: flex; flex-direction: column; gap: 12px; align-items: center; text-align: center; margin: auto; max-width: 360px; padding: 24px; font-size: .875rem; color: var(--hint); overflow: auto }
+.explorer-state h2 { font-size: 1.25rem; font-weight: 600; color: var(--foreground); letter-spacing: -.03em; overflow-wrap: anywhere }
+.explorer-state p { line-height: 1.6; margin-bottom: 8px }
+@media (max-width: 1119px) {
+  .work-body[data-exploring=true] .chat-panel { position: absolute; inset: 0; z-index: 5; border: none }
+  .work-body[data-exploring=true][data-chat=true] .table-explorer { visibility: hidden }
+}
+@media (max-width: 767px) {
+  .work-bar, .explore-tools, .map-nav, .table-explorer footer { padding: 6px 9px; gap: 4px }
+  .work-bar { min-height: 56px }
+  .workspace-shell :is(.work-bar,.explore-tools,.map-nav,footer,.threads,.explorer-state) button { min-height: 44px; padding-inline: 7px }
+  .threads button { min-width: 38px }
+  .map-nav select { height: 44px }
+  .table-explorer .map-zoom button { min-width: 30px; padding-inline: 5px }
+  .table-explorer footer { font-size: .7rem }
+}
+@media (max-height: 700px) {
+  .workspace-nav { overflow: auto }
+  .workspace-nav > .overflow-y-auto { flex: none }
+}

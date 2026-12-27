@@ -1,8 +1,10 @@
 import { createSlice, createAsyncThunk, type PayloadAction } from '@reduxjs/toolkit';
-import { apiPrompt, apiChatHistory, apiClearHistory, clearTokens, type QueryProgress } from '@/lib/api';
+import { logout } from './authSlice';
+import { apiPrompt, apiChatHistory, apiFetch, type ChatThread, clearTokens, type QueryProgress } from '@/lib/api';
 
 export interface ChatMessage {
   id: string;
+  table?: string;
   role: 'user' | 'assistant';
   content: string;
   type: 'text' | 'table' | 'graph' | 'confirmation';
@@ -10,7 +12,18 @@ export interface ChatMessage {
   timestamp: string;
 }
 
+type ChatRoot = { chat: ChatState };
 interface ChatState {
+  threads: ChatThread[];
+  activeId: string;
+  historyRequest?: string;
+  promptRequest?: string;
+  table?: string;
+  historyError: boolean;
+  saveError: boolean;
+  hasEarlier?: boolean;
+  loadingEarlier?: boolean;
+  earlierError?: boolean;
   messages: ChatMessage[];
   isLoading: boolean;
   progress: QueryProgress[];
@@ -18,6 +31,7 @@ interface ChatState {
 }
 
 const initialState: ChatState = {
+  threads: [], activeId: '', historyError: false, saveError: false,
   messages: [],
   isLoading: false,
   progress: [],
@@ -152,6 +166,7 @@ function historyEntryToChatMessage(entry: Record<string, unknown>): ChatMessage 
       id: String(entry.id || nextId()),
       role: 'user',
       content: text,
+      table: typeof entry.table === 'string' ? entry.table : undefined,
       type: 'text',
       response: text,
       timestamp,
@@ -217,12 +232,14 @@ function normalizeHistory(data: unknown): ChatMessage[] {
 
 export const sendPrompt = createAsyncThunk(
   'chat/sendPrompt',
-  async (prompt: string, { dispatch, rejectWithValue }) => {
+  async (prompt: string, { dispatch, rejectWithValue, getState, requestId }) => {
+    const { activeId, table } = (getState() as ChatRoot).chat;
     // Add user message immediately
     const userMsg: ChatMessage = {
       id: nextId(),
       role: 'user',
       content: prompt,
+      table,
       type: 'text',
       response: prompt,
       timestamp: new Date().toISOString(),
@@ -230,7 +247,9 @@ export const sendPrompt = createAsyncThunk(
     dispatch(addMessage(userMsg));
 
     try {
-      const res = await apiPrompt(prompt, (message) => dispatch(setProgress(message)));
+      const res = await apiPrompt(prompt, activeId, table, (message) => {
+        if ((getState() as ChatRoot).chat.promptRequest === requestId) dispatch(setProgress(message));
+      });
 
       // Handle auth failures returned as HTTP 200 with error status in body
       if (res.data.status === 404 || res.data.status === 401 || res.data.status === 410) {
@@ -252,46 +271,44 @@ export const sendPrompt = createAsyncThunk(
           response: payload,
           timestamp: new Date().toISOString(),
         };
-        return assistantMsg;
+        return { assistantMsg, saved: res.data.saved !== false };
       }
       return rejectWithValue(res.data?.message || 'Failed to get response');
     } catch (error) {
       return rejectWithValue(error instanceof Error ? error.message : 'Could not reach Qurate. Please try again.');
     }
-  }
+  },
+  { condition: (_, { getState }) => {
+    const state = (getState() as ChatRoot).chat;
+    return Boolean(state.activeId && !state.isLoading && !state.historyRequest && !state.historyError);
+  } }
 );
 
-export const fetchChatHistory = createAsyncThunk(
-  'chat/fetchHistory',
-  async (_, { rejectWithValue }) => {
-    try {
-      const res = await apiChatHistory();
 
-      // Backend auth failure is returned as HTTP 200 with status 404 in body
-      if (res.data.status === 404 || res.data.status === 401 || res.data.status === 410) {
-        clearTokens();
-        window.location.href = '/login';
-        return rejectWithValue(res.data.message);
-      }
+export function newChatId() {
+  return crypto.randomUUID().replaceAll('-', '');
+}
 
-      return normalizeHistory(res.data);
-    } catch {
-      return rejectWithValue('Failed to fetch history');
-    }
+// No id means the account or workspace changed. Never reuse the old sidebar.
+export const openChat = createAsyncThunk('chat/open', async (id?: string) => {
+  let threads: ChatThread[] | undefined;
+  if (!id) {
+    const res = await apiFetch<{data: ChatThread[]}>('/chats');
+    if (!res.ok || !Array.isArray(res.data.data)) throw new Error('Chats unavailable');
+    threads = res.data.data;
+    id = threads![0]?.id;
   }
-);
+  if (!id) return { id: newChatId(), threads, messages: [], more: false };
+  const res = await apiChatHistory(id);
+  if (!res.ok || res.data.status !== 200) throw new Error('Chat unavailable');
+  return { id, threads, messages: normalizeHistory(res.data), more: res.data.more };
+});
 
-export const clearChatHistory = createAsyncThunk(
-  'chat/clearHistory',
-  async (_, { rejectWithValue }) => {
-    try {
-      await apiClearHistory();
-      return true;
-    } catch {
-      return rejectWithValue('Failed to clear history');
-    }
-  }
-);
+export const loadEarlier = createAsyncThunk('chat/earlier', async (id: string) => {
+  const res = await apiChatHistory(id, 200);
+  if (!res.ok || res.data.status !== 200) throw new Error('History unavailable');
+  return normalizeHistory(res.data);
+});
 
 const chatSlice = createSlice({
   name: 'chat',
@@ -300,8 +317,21 @@ const chatSlice = createSlice({
     addMessage(state, action: PayloadAction<ChatMessage>) {
       state.messages.push(action.payload);
     },
-    clearMessages(state) {
-      state.messages = [];
+    selectTable(state, action: PayloadAction<string | undefined>) {
+      state.table = action.payload;
+    },
+    startChat(state, action: PayloadAction<string>) {
+      return { ...initialState, activeId: action.payload, threads: state.threads, table: state.table };
+    },
+    renameThread(state, action: PayloadAction<{id:string; title:string}>) {
+      const item = state.threads.find(t => t.id === action.payload.id);
+      if (item) item.title = action.payload.title;
+    },
+    removeThread(state, action: PayloadAction<{id: string; next: string}>) {
+      state.threads = state.threads.filter(t => t.id !== action.payload.id);
+      if (state.activeId === action.payload.id) {
+        return { ...initialState, activeId: action.payload.next, threads: state.threads, table: state.table };
+      }
     },
     setProgress(state, action: PayloadAction<QueryProgress>) {
       state.progress.push(action.payload);
@@ -310,40 +340,72 @@ const chatSlice = createSlice({
   },
   extraReducers: (builder) => {
     builder
-      .addCase(sendPrompt.pending, (state) => {
+      .addCase(logout, () => initialState)
+      .addCase(openChat.pending, (state, action) => ({
+        ...initialState, historyRequest: action.meta.requestId,
+        activeId: action.meta.arg || '', threads: action.meta.arg ? state.threads : [],
+        table: action.meta.arg ? state.table : undefined,
+      }))
+      .addCase(openChat.fulfilled, (state, action) => {
+        if (state.historyRequest !== action.meta.requestId) return;
+        state.historyRequest = undefined;
+        state.messages = action.payload.messages;
+        state.hasEarlier = action.payload.more;
+        state.activeId = action.payload.id;
+        if (action.payload.threads) state.threads = action.payload.threads;
+      })
+      .addCase(openChat.rejected, (state, action) => {
+        if (state.historyRequest !== action.meta.requestId) return;
+        state.historyRequest = undefined;
+        state.historyError = true;
+      })
+      .addCase(loadEarlier.pending, state => {
+        state.loadingEarlier = true;
+        state.earlierError = false;
+      })
+      .addCase(loadEarlier.rejected, (state, action) => {
+        if (action.meta.arg !== state.activeId) return;
+        state.loadingEarlier = false;
+        state.earlierError = true;
+      })
+      .addCase(loadEarlier.fulfilled, (state, action) => {
+        if (action.meta.arg !== state.activeId) return;
+        state.loadingEarlier = false;
+        const first = state.messages[0];
+        const start = action.payload.findIndex(m => m.timestamp === first?.timestamp && m.role === first.role);
+        if (start > 0) state.messages.unshift(...action.payload.slice(0, start));
+        state.hasEarlier = false;
+      })
+      .addCase(sendPrompt.pending, (state, action) => {
+        state.promptRequest = action.meta.requestId;
         state.isLoading = true;
         state.progress = [{ stage: 'start', detail: 'Starting your request' }];
         state.error = null;
       })
       .addCase(sendPrompt.fulfilled, (state, action) => {
+        if (state.promptRequest !== action.meta.requestId) return;
         state.isLoading = false;
         state.progress = [];
-        if (action.payload) {
-          state.messages.push(action.payload);
+        const { assistantMsg, saved } = action.payload;
+        state.messages.push(assistantMsg);
+        state.saveError = !saved;
+        if (saved) {
+          const existing = state.threads.find(t => t.id === state.activeId);
+          state.threads = state.threads.filter(t => t.id !== state.activeId);
+          state.threads.unshift({
+            id: state.activeId, title: existing?.title ?? action.meta.arg.trim().slice(0, 80),
+            updated: assistantMsg.timestamp,
+          });
         }
       })
       .addCase(sendPrompt.rejected, (state, action) => {
+        if (state.promptRequest !== action.meta.requestId) return;
         state.isLoading = false;
         state.progress = [];
-        state.error = action.payload as string;
-        // Show the error as a chat message so the user sees feedback
-        state.messages.push({
-          id: `msg_err_${Date.now()}`,
-          role: 'assistant',
-          content: (action.payload as string) || 'Something went wrong. Please try again.',
-          type: 'text',
-          response: (action.payload as string) || 'Something went wrong. Please try again.',
-          timestamp: new Date().toISOString(),
-        });
-      })
-      .addCase(fetchChatHistory.fulfilled, (state, action) => {
-        state.messages = action.payload;
-      })
-      .addCase(clearChatHistory.fulfilled, (state) => {
-        state.messages = [];
+        state.error = String(action.payload || 'Could not reach Qurate.');
       });
   },
 });
 
-export const { addMessage, clearMessages, setProgress } = chatSlice.actions;
+export const { addMessage, startChat, setProgress, selectTable, renameThread, removeThread } = chatSlice.actions;
 export default chatSlice.reducer;
