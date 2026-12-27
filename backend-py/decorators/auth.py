@@ -29,6 +29,8 @@ def authentication_decorator(accessToken : JWToken):
                         raise HTTPException(status_code=503, detail="Account verification is temporarily unavailable.")
                     if not lookup or not lookup.get("anotherValid"):
                         raise HTTPException(status_code=401, detail="Account no longer exists. Please sign in again.")
+                    if tokenStatus.anotherValid.get("auth_version", 0) != lookup["anotherValid"].get("auth_version", 0):
+                        raise HTTPException(status_code=401, detail="Your password changed. Sign in again.")
                     workspace_id = request.headers.get("x-workspace-id")
                     request.state.database_name = _safe_db_name(tokenStatus.anotherValid["email"])
                     request.state.conversation_id = str(user_id)

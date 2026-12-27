@@ -23,6 +23,7 @@ interface AuthState {
 }
 
 type AuthResponse = {
+  detail?: string;
   status?: number;
   message?: string;
   anotherValid?: unknown;
@@ -48,6 +49,7 @@ function readStoredUser(): AuthUser | null {
 }
 
 function messageFor(data: AuthResponse, fallback: string) {
+  if (typeof data.detail === 'string') return data.detail;
   if (data.status === 401) return 'The email or password is incorrect.';
   if (data.status === 409) return 'An account already exists with that email or phone number.';
   if (data.status === 422) return 'Please check the information and try again.';

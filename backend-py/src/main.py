@@ -1,5 +1,8 @@
 from fastapi import FastAPI, Response, Request, UploadFile, File, HTTPException, Header
 from fastapi.responses import StreamingResponse
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.concurrency import run_in_threadpool
@@ -29,6 +32,7 @@ from postgresdb import member_access
 from agents.agent import Agent
 from agents.snapshots import SnapshotStore
 from src.billing import Billing, routes as billing_routes
+from src.email_auth import EmailAuth, routes as email_routes
 from decorators.auth import authentication_decorator
 
 load_dotenv()
@@ -60,6 +64,14 @@ resend_from_email = _clean_env(os.getenv("RESEND_FROM_EMAIL"))
 
 app = FastAPI()
 server = app
+
+
+@server.exception_handler(RequestValidationError)
+async def safe_validation(request: Request, exc: RequestValidationError):
+    if request.url.path in ("/login", "/sign-up") or request.url.path.startswith("/auth/email/"):
+        # FastAPI's default response includes invalid input, including passwords.
+        return JSONResponse(status_code=422, content={"detail": "Check the email, code or password and try again."})
+    return await request_validation_exception_handler(request, exc)
 
 cors_origins = [
     origin.strip().rstrip("/")
@@ -251,36 +263,39 @@ def signUp(user: userModel.UserRes):
 
 
 @server.post("/login", response_model=falseRes.ErrRes | trueRes.SuccessRes)
-def login(user: userModel.loginReq, response: Response, request: Request):
+def login(user: userModel.loginReq, response: Response):
     db_user_res = mongo_db.retreieveUserInfo(email=user.email)
     if not db_user_res or db_user_res.get("status") != 200 or db_user_res.get("anotherValid") is None:
         return falseRes.ErrRes(status=401, message="user not found or database error", anotherValid=None)
 
     db_user      = db_user_res["anotherValid"]
     password_byte = user.password.encode()
-    is_valid     = password.Password.verifyPassword(password_byte, db_user["password"].encode("utf-8"))
+    is_valid = len(password_byte) <= 72 and password.Password.verifyPassword(
+        password_byte, db_user["password"].encode("utf-8")
+    )
 
     if not is_valid:
         return falseRes.ErrRes(status=401, message="invalid password", anotherValid=None)
 
-    payloadd = {"email": db_user["email"], "user_id": db_user["user_id"], "name": db_user["name"]}
-    payload_instance = payload.Payload.model_validate(payloadd)
+    return _start_session(db_user, response)
 
-    accToken = str(access_token.createToken(payload_instance).anotherValid)
-    response.headers["accesstoken"]  = accToken
-    rfToken                           = str(refresh_token.createToken(payload_instance).anotherValid)
 
-    if request.headers.get("refreshtoken") is not None:
-        redis_client.invalidateRefreshToken(
-            refreshToken=str(request.headers.get("refreshtoken")), email=db_user["email"]
-        )
-
+def _start_session(db_user, response):
+    claims = payload.Payload.model_validate(db_user)
+    access = access_token.createToken(claims)
+    refresh = refresh_token.createToken(claims)
+    if access.status != 201 or refresh.status != 201:
+        raise HTTPException(503, "Could not start your session. Please try again.")
+    accToken, rfToken = access.anotherValid, refresh.anotherValid
+    if redis_client.addRefreshTokenToRedis(rfToken, db_user["email"]).status != 201:
+        raise HTTPException(503, "Session storage is temporarily unavailable.")
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["accesstoken"] = accToken
     response.headers["refreshtoken"] = rfToken
-    redis_client.addRefreshTokenToRedis(rfToken, db_user["email"])
 
     return trueRes.SuccessRes(
         status=200,
-        message="logged in succesfully",
+        message="Signed in successfully",
         anotherValid={
             "accessToken": accToken,
             "refreshToken": rfToken,
@@ -291,6 +306,10 @@ def login(user: userModel.loginReq, response: Response, request: Request):
             }
         }
     )
+
+
+email_auth = EmailAuth(mongo_db.database, resend_api_key, resend_from_email, refresh_secret)
+server.include_router(email_routes(email_auth, _start_session))
 
 
 @server.post("/refresh")
@@ -309,16 +328,22 @@ def refreshTokenGeneration(response: Response, request: Request) -> falseRes.Err
                 raise HTTPException(status_code=503, detail="Account verification is temporarily unavailable.")
             if not account or not account.get("anotherValid"):
                 raise HTTPException(status_code=401, detail="Account no longer exists. Please sign in again.")
-            refreshTokenStatus  = redis_client.checkRefreshTokenStatus(refreshToken=rfToken, email=userEmail)
+            if verificationStatus.anotherValid.get("auth_version", 0) != account["anotherValid"].get("auth_version", 0):
+                raise HTTPException(401, "Your password changed. Sign in again.")
+            refreshTokenStatus = redis_client.checkRefreshTokenStatus(refreshToken=rfToken, email=userEmail)
 
-            if refreshTokenStatus.anotherValid:
+            if refreshTokenStatus.status != 200:
+                raise HTTPException(503, "Session storage is temporarily unavailable.")
+            if refreshTokenStatus.anotherValid is True:
                 redis_client.invalidateRefreshToken(rfToken, userEmail)
                 payload_instance = payload.Payload.model_validate(verificationStatus.anotherValid)
                 newRf            = refresh_token.createToken(payload_instance).anotherValid
-                redis_client.addRefreshTokenToRedis(str(newRf), userEmail)
+                if redis_client.addRefreshTokenToRedis(str(newRf), userEmail).status != 201:
+                    raise HTTPException(503, "Session storage is temporarily unavailable.")
                 accToken = str(access_token.createToken(payload_instance).anotherValid)
                 response.headers["accesstoken"]  = accToken
                 response.headers["refreshtoken"] = str(newRf)
+                response.headers["Cache-Control"] = "no-store"
                 return trueRes.SuccessRes(
                     status=200,
                     message="Valid refresh token used",

@@ -109,14 +109,15 @@ export async function apiFetch<T = unknown>(
   options: FetchOptions = {}
 ): Promise<{ ok: boolean; status: number; data: T; headers: Headers }> {
   let { accessToken } = getTokens();
+  const publicAuth = path === '/login' || path === '/sign-up' || path.startsWith('/auth/email/');
 
   const headers: Record<string, string> = {
     ...(options.isFormData ? {} : { 'Content-Type': 'application/json' }),
-    ...workspaceHeaders(path),
+    ...(!publicAuth && workspaceHeaders(path)),
     ...options.headers,
   };
 
-  if (accessToken && path !== '/billing/catalog' && !path.startsWith('/billing/quote?')) {
+  if (!publicAuth && accessToken && path !== '/billing/catalog' && !path.startsWith('/billing/quote?')) {
     headers['accesstoken'] = accessToken;
   }
 
@@ -135,7 +136,7 @@ export async function apiFetch<T = unknown>(
   let res = await fetch(apiUrl(path), fetchOpts);
 
   // Handle expired access token — try refresh
-  if (res.status === 410) {
+  if (!publicAuth && res.status === 410) {
     if (await refreshOnce()) {
       accessToken = getTokens().accessToken;
       headers.accesstoken = accessToken;
@@ -144,7 +145,7 @@ export async function apiFetch<T = unknown>(
   }
 
   // Handle tampered/invalid token
-  if ((res.status === 401 || res.status === 410) && path !== '/login' && path !== '/sign-up') {
+  if (!publicAuth && (res.status === 401 || res.status === 410)) {
     clearTokens();
     window.location.assign(loginDestination(window.location));
     return { ok: false, status: res.status, data: {} as T, headers: res.headers };
@@ -162,9 +163,19 @@ export async function apiFetch<T = unknown>(
 
 // ── Typed API Functions ──
 
-export interface LoginPayload {
-  email: string;
-  password: string;
+export type CodePayload = { email: string; code: string; challenge_id: string };
+export type LoginPayload = { email: string; password: string } | CodePayload;
+export type EmailChallenge = { challenge_id: string; resend_after: number; expires_in: number };
+export type Delivery = 'configured' | 'testing' | 'unavailable';
+
+export async function emailAuth<T>(action: 'request' | 'reset' | 'status', body?: unknown): Promise<T> {
+  const res = await apiFetch<T & { detail?: string }>('/auth/email/' + action, {
+    method: action === 'status' ? 'GET' : 'POST', body,
+  });
+  if (!res.ok) {
+    throw new Error(typeof res.data?.detail === 'string' ? res.data.detail : 'Email authentication is unavailable. Try again later.');
+  }
+  return res.data;
 }
 
 export interface SignUpPayload {
@@ -204,7 +215,7 @@ export interface ChatHistoryItem {
 }
 
 export async function apiLogin(payload: LoginPayload) {
-  const res = await apiFetch<ApiResponse>('/login', {
+  const res = await apiFetch<ApiResponse & { detail?: string }>('code' in payload ? '/auth/email/verify' : '/login', {
     method: 'POST',
     body: payload,
   });

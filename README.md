@@ -82,6 +82,12 @@ Ask “create a dashboard of sales by quarter” to save a chart or table from a
 <td width="50%">
 
 ### 🔐 Security & Auth
+
+Existing users can sign in with a password or a one-time email code. **Forgot password?** requests a separate reset code. A reset changes the password, signs out existing sessions and requires a fresh sign-in. Email codes are an alternative sign-in method, not a mandatory second factor.
+
+Set `RESEND_API_KEY` and `RESEND_FROM_EMAIL` on the API server. [Verify a sending domain in Resend](https://resend.com/domains) before general release. The [test sender](https://resend.com/docs/knowledge-base/403-error-resend-dev-domain) can reach only the address associated with the Resend account. Change the sender in local and Vercel production settings, then restart or redeploy the API.
+
+Codes last ten minutes and allow five attempts. Resending after 60 seconds replaces the previous challenge. The API limits sends by email and IP and returns the same response for existing and unknown addresses. MongoDB stores keyed digests and expiring counters. Email sign-in, password recovery and destructive SQL approvals have separate checks.
 - **JWT-based** authentication with access + refresh tokens
 - **Sandboxed PostgreSQL** databases per user
 - Deterministic query validation; destructive table changes require user confirmation
@@ -273,6 +279,10 @@ Qurate/
 |--------|----------|-------------|
 | `POST` | `/sign-up` | Register a new user (creates sandbox DB) |
 | `POST` | `/login` | Authenticate and receive JWT tokens |
+| `GET` | `/auth/email/status` | Check whether email delivery is configured, testing or unavailable |
+| `POST` | `/auth/email/request` | Request a login or reset code with email and purpose |
+| `POST` | `/auth/email/verify` | Exchange email, challenge ID and login code for a session |
+| `POST` | `/auth/email/reset` | Submit email, challenge ID, reset code and new password |
 | `POST` | `/refresh` | Exchange refresh token for new access token |
 | `GET` | `/billing/catalog` | Billing mode, countries and per-user limits |
 | `GET` | `/billing/quote?country=IN` | Proposed beta price or provider quote in minor units |
@@ -465,7 +475,7 @@ Run the frontend checks from `frontend/`:
 pnpm run build
 pnpm run lint
 pnpm exec playwright install chromium
-pnpm run test:billing
+pnpm run test:browser
 ```
 
 Run all backend tests against disposable Postgres, Redis, MongoDB, and snapshot-worker services. Build the backend image first; the integration test uses synthetic records and makes OpenRouter calls only when the credentials in `backend-py/.env` are configured.

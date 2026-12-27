@@ -1,4 +1,5 @@
 from jose import jwt, exceptions
+import uuid
 import datetime
 from datetime import timedelta, timezone
 from models import userModel, payload, trueRes, falseRes
@@ -19,6 +20,7 @@ class JWToken:
                 exp = currTime + timedelta(minutes=int(self._valid_duration))
                 
             user = userPayload.model_dump()
+            user["jti"] = uuid.uuid4().hex
             user["exp"] = exp
             user["iat"] = currTime
             
