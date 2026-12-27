@@ -14,6 +14,11 @@ class DataSummaryRequest(BaseModel):
 
 class ConfirmOperationRequest(BaseModel):
     token: Annotated[str, Field(min_length=32, max_length=128)]
+    code: Annotated[str | None, Field(pattern=r"^\d{6}$")] = None
+
+
+class OperationCodeRequest(BaseModel):
+    token: Annotated[str, Field(min_length=32, max_length=128)]
 
 
 class ProcedureDraftRequest(BaseModel):

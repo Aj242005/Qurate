@@ -33,6 +33,8 @@ def authentication_decorator(accessToken : JWToken):
                     request.state.database_name = _safe_db_name(tokenStatus.anotherValid["email"])
                     request.state.conversation_id = str(user_id)
                     request.state.workspace_role = "owner"
+                    request.state.workspace_id = None
+                    request.state.workspace_access = {}
                     if workspace_id:
                         if not re.fullmatch(r"[0-9a-f]{32}", workspace_id):
                             raise HTTPException(status_code=403, detail="Workspace access denied.")
@@ -49,6 +51,8 @@ def authentication_decorator(accessToken : JWToken):
                         request.state.database_name = workspace["database"]
                         request.state.conversation_id = f"{user_id}:{workspace_id}"
                         request.state.workspace_role = member["role"]
+                        request.state.workspace_id = workspace_id
+                        request.state.workspace_access = member.get("access") or {}
                     return await childFunc(request=request, *args, **kwargs, verifiedObj = tokenStatus.anotherValid)
                 else:
                     if(tokenStatus.status == 565):

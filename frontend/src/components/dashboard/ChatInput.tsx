@@ -179,14 +179,14 @@ export default function ChatInput({ onUploadExcel }: ChatInputProps) {
           onKeyDown={handleKeyDown}
           placeholder="Ask anything about your data..."
           rows={1}
-          className="focus-ring min-h-11 flex-1 resize-none rounded-xl border border-[var(--border)] bg-[var(--card)] px-4 py-3 text-sm text-[var(--foreground)] placeholder:text-[var(--muted-foreground)] outline-none transition-colors focus:border-[var(--primary)]"
+          className="focus-ring min-h-11 min-w-0 flex-1 resize-none rounded-xl border border-[var(--border)] bg-[var(--card)] px-4 py-3 text-sm text-[var(--foreground)] placeholder:text-[var(--muted-foreground)] outline-none transition-colors focus:border-[var(--primary)]"
           aria-label="Ask Qurate about your data"
         />
 
         <button
           onClick={handleSend}
           disabled={!input.trim() || isLoading}
-          className="focus-ring flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-[var(--primary)] text-white transition-colors hover:bg-[var(--q-purple-deep)] disabled:cursor-not-allowed disabled:opacity-40"
+          className="focus-ring flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-[var(--primary)] text-[var(--primary-foreground)] transition-colors hover:bg-[var(--primary-hover)] disabled:cursor-not-allowed disabled:opacity-40"
           aria-label="Send prompt"
         >
           <Send size={18} />

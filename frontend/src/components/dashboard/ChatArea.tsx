@@ -1,15 +1,42 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 import { motion } from 'motion/react';
-import { Database, FileSpreadsheet, Sparkles } from 'lucide-react';
+import { Check, Database, FileSpreadsheet, LoaderCircle, Sparkles } from 'lucide-react';
 import type { RootState } from '@/store/store';
 import type { AppDispatch } from '@/store/store';
 import { sendPrompt } from '@/store/chatSlice';
+import type { QueryProgress } from '@/lib/api';
 import TextMessage from './TextMessage';
 import TableMessage from './TableMessage';
 import GraphMessage from './GraphMessage';
 import ConfirmationMessage from './ConfirmationMessage';
-import LoadingShimmer from '@/components/ui/LoadingShimmer';
+
+function QueryActivity({ steps }: { steps: QueryProgress[] }) {
+  const [seconds, setSeconds] = useState(0);
+  useEffect(() => {
+    const timer = window.setInterval(() => setSeconds((current) => current + 1), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+  const visible = steps.slice(-5);
+  const latest = visible.at(-1)?.detail || 'Starting your request';
+
+  return <div className="w-full max-w-xl border border-[var(--border)] bg-[var(--card)] px-4 py-4 text-[var(--foreground)] shadow-[0_12px_28px_-22px_#07131d70] sm:px-5">
+    <div className="flex items-center justify-between gap-4 border-b border-[var(--border)] pb-3">
+      <span className="text-sm font-semibold">Working in your database</span>
+      <span className="text-xs tabular-nums text-[var(--muted-foreground)]">{seconds}s</span>
+    </div>
+    <ol className="mt-3 space-y-2" aria-hidden="true">
+      {visible.map((step, index) => {
+        const current = index === visible.length - 1;
+        return <li key={`${step.stage}-${index}`} className={`flex items-start gap-3 text-sm leading-5 ${current ? 'font-medium' : 'text-[var(--muted-foreground)]'}`}>
+          {current ? <LoaderCircle size={15} className="mt-0.5 shrink-0 animate-spin text-[var(--primary)]" /> : <Check size={15} className="mt-0.5 shrink-0 text-[var(--muted-foreground)]" />}
+          <span>{step.detail}</span>
+        </li>;
+      })}
+    </ol>
+    <span role="status" aria-live="polite" className="sr-only">{latest}</span>
+  </div>;
+}
 
 export default function ChatArea({ onUploadExcel }: { onUploadExcel: () => void }) {
   const { messages, isLoading, progress } = useSelector((s: RootState) => s.chat);
@@ -24,22 +51,22 @@ export default function ChatArea({ onUploadExcel }: { onUploadExcel: () => void 
   // Empty state
   if (messages.length === 0 && !isLoading) {
     return (
-      <div className="flex flex-1 flex-col items-center justify-center px-6 py-14">
+      <div className="flex min-h-0 flex-1 flex-col items-center overflow-y-auto px-5 py-8 md:py-14">
         <motion.div
           initial={{ opacity: 0, scale: 0.9 }}
           animate={{ opacity: 1, scale: 1 }}
           transition={{ duration: 0.5 }}
-          className="w-full max-w-2xl text-center"
+          className="my-auto w-full max-w-2xl text-center"
         >
-          <div className="mb-4 text-xs font-semibold uppercase tracking-[.18em] text-[var(--muted-foreground)]">Your workspace / Ready</div>
-          <h2 className="text-4xl font-semibold leading-tight tracking-[-0.055em] md:text-5xl">
-            What do you want to find out{user?.name ? `, ${user.name.split(' ')[0]}` : ''}?
+          <div className="mb-4 font-mono text-xs uppercase tracking-[.06em] text-[var(--muted-foreground)]">Your workspace</div>
+          <h2 className="text-3xl leading-tight tracking-[-.04em] wrap-anywhere md:text-5xl">
+            What do you want to <em className="text-[1.14em] [font-family:var(--type-italic)]">find out</em>{user?.name ? `, ${user.name.split(' ')[0]}` : ''}?
           </h2>
           <p className="mx-auto mt-2 max-w-xl leading-7 text-[var(--muted-foreground)]">
             Ask about your tables, create a new one, or bring in a spreadsheet to explore.
           </p>
 
-          <div className="mt-10 grid gap-3 text-left sm:grid-cols-3">
+          <div className="mt-7 grid gap-3 text-left sm:grid-cols-3">
             {[
               { icon: Database, text: 'Show my tables', action: () => dispatch(sendPrompt('Show all tables in my database')) },
               { icon: FileSpreadsheet, text: 'Import a spreadsheet', action: onUploadExcel },
@@ -51,9 +78,9 @@ export default function ChatArea({ onUploadExcel }: { onUploadExcel: () => void 
                 onClick={suggestion.action}
                 whileHover={{ y: -2 }}
                 whileTap={{ scale: 0.97 }}
-                className="focus-ring min-h-36 border border-[var(--border)] bg-[var(--card)] p-5 text-left text-sm font-medium text-[var(--foreground)] transition-colors hover:border-[var(--primary)]"
+                className="focus-ring flex items-center gap-3 sm:block sm:min-h-32 border border-[var(--border)] bg-[var(--card)] p-5 text-left text-sm font-medium text-[var(--foreground)] transition-colors hover:border-[var(--primary)]"
               >
-                <suggestion.icon size={18} className="mb-3 text-[var(--primary)]" />
+                <suggestion.icon size={18} className="sm:mb-3 text-[var(--primary)]" />
                 {suggestion.text}
               </motion.button>
             ))}
@@ -109,10 +136,7 @@ export default function ChatArea({ onUploadExcel }: { onUploadExcel: () => void 
             animate={{ opacity: 1, y: 0 }}
             className="flex justify-start"
           >
-            <div className="glass max-w-[80%] rounded-2xl rounded-tl-md px-4 py-4">
-              <p className="mb-3 text-xs text-[var(--muted-foreground)]">{progress || 'Working on your request…'}</p>
-              <LoadingShimmer lines={3} />
-            </div>
+            <QueryActivity steps={progress} />
           </motion.div>
         )}
 

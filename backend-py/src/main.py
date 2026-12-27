@@ -6,22 +6,29 @@ from starlette.concurrency import run_in_threadpool
 from dotenv import load_dotenv
 import asyncio
 import json
+import logging
 import secrets
 import smtplib
 import os
 import hashlib
 import hmac
 import uuid
+import requests
+import re
 from datetime import datetime, timezone, timedelta
 from email.message import EmailMessage
+from psycopg import sql as pgsql
+from psycopg import Error as PostgresError
 from models import falseRes, userModel, trueRes, payload, promptModel, workspaceModel
 from utils import generateuuid, password
 from db import mongo
 from utils.jwt import JWToken
 from redisdb.redis_main import RedisBasic
 from postgresdb.main_postgres import Postgres, _safe_db_name
+from postgresdb import member_access
 from agents.agent import Agent
 from agents.snapshots import SnapshotStore
+from src.billing import Billing, routes as billing_routes
 from decorators.auth import authentication_decorator
 
 load_dotenv()
@@ -47,6 +54,8 @@ procedure_admin_token = _clean_env(os.getenv("PROCEDURE_ADMIN_TOKEN"))
 smtp_host = _clean_env(os.getenv("SMTP_HOST"))
 smtp_from = _clean_env(os.getenv("SMTP_FROM"))
 public_app_url = _clean_env(os.getenv("PUBLIC_APP_URL")).rstrip("/")
+resend_api_key = _clean_env(os.getenv("RESEND_API_KEY"))
+resend_from_email = _clean_env(os.getenv("RESEND_FROM_EMAIL"))
 
 server = FastAPI()
 
@@ -73,6 +82,8 @@ server.state.workspace_lookup = mongo_db.getWorkspace
 access_token  = JWToken(secret=access_secret,  duration=access_duration,  typeof="access")
 refresh_token = JWToken(secret=refresh_secret, duration=refresh_duration, typeof="refresh")
 redis_client  = RedisBasic()
+billing = Billing(mongo_db.database, redis_client.redisClient)
+server.include_router(billing_routes(billing, access_token))
 llm_agent     = Agent(
     api_key=openrouter_api, model=openrouter_model,
     schema_cache=redis_client, vector_store=mongo_db,
@@ -119,6 +130,35 @@ def _open_user_database(dbname: str) -> Postgres:
         password=role_password, dbname=dbname, host=postgres_host,
         user=role_name, port=postgres_port,
     )
+
+
+def _sync_member_access(dbname: str, user_id: str, access: dict[str, list[str]]) -> None:
+    member_access.sync_member_views(
+        dbname, user_id, access, postgres_role_secret,
+        postgres_host, postgres_port, postgres_user, postgres_pass,
+    )
+    redis_client.markDatabaseRoleReady(f"{dbname}:{user_id}", ttl=86400)
+    redis_client.invalidateSchemaContext(f"{dbname}:{user_id}")
+
+
+def _open_request_database(request: Request, user_id: str) -> Postgres:
+    dbname = request.state.database_name
+    if request.state.workspace_role == "owner":
+        return _open_user_database(dbname)
+    access_key = f"{dbname}:{user_id}"
+    if not redis_client.isDatabaseRoleReady(access_key):
+        _sync_member_access(dbname, user_id, request.state.workspace_access)
+    return member_access.open_member_database(
+        dbname, user_id, postgres_role_secret, postgres_host, postgres_port,
+    )
+
+
+def _request_schema_name(request: Request, user_id: str) -> str:
+    if request.state.workspace_role == "owner":
+        return "public"
+    return member_access.member_identity(
+        request.state.database_name, user_id, postgres_role_secret,
+    )[1]
 
 
 def _open_admin_database(dbname: str) -> Postgres:
@@ -327,7 +367,100 @@ async def workspace_members(workspace_id: str, request: Request, verifiedObj: di
     workspace = await run_in_threadpool(mongo_db.getWorkspace, workspace_id)
     if not workspace or not any(m["user_id"] == verifiedObj["user_id"] for m in workspace["members"]):
         raise HTTPException(status_code=403, detail="Workspace access denied.")
-    return {"status": 200, "data": workspace["members"]}
+    return {"status": 200, "data": mongo_db.workspaceForUser(workspace, verifiedObj["user_id"])["members"]}
+
+
+def _workspace_base_columns(dbname: str) -> dict[str, list[str]]:
+    database = _open_admin_database(dbname)
+    try:
+        database.cursor.execute(
+            "SELECT c.table_name, c.column_name FROM information_schema.columns c "
+            "JOIN information_schema.tables t ON t.table_schema = c.table_schema "
+            "AND t.table_name = c.table_name "
+            "WHERE c.table_schema = 'public' AND t.table_type = 'BASE TABLE' "
+            "ORDER BY c.table_name, c.ordinal_position"
+        )
+        result: dict[str, list[str]] = {}
+        for table, column in database.cursor.fetchall():
+            result.setdefault(table, []).append(column)
+        return result
+    finally:
+        database.close()
+
+
+@server.get("/workspaces/{workspace_id}/access-options")
+@authentication_decorator(access_token)
+async def workspace_access_options(workspace_id: str, request: Request, verifiedObj: dict):
+    workspace = await run_in_threadpool(mongo_db.getWorkspace, workspace_id)
+    actor = next((m for m in (workspace or {}).get("members", []) if m["user_id"] == verifiedObj["user_id"]), None)
+    if not actor or actor["role"] not in ("owner", "admin"):
+        raise HTTPException(status_code=403, detail="Only owners and admins can manage access.")
+    available = await run_in_threadpool(_workspace_base_columns, workspace["database"])
+    if actor["role"] == "admin":
+        assigned = actor.get("access") or {}
+        available = {
+            table: [column for column in columns if column in assigned.get(table, [])]
+            for table, columns in available.items() if table in assigned
+        }
+    return {"status": 200, "data": available}
+
+
+@server.put("/workspaces/{workspace_id}/members/{member_id}/access")
+@authentication_decorator(access_token)
+async def update_workspace_member_access(
+    workspace_id: str, member_id: str, body: workspaceModel.MemberAccessUpdate,
+    request: Request, verifiedObj: dict,
+):
+    workspace = await run_in_threadpool(mongo_db.getWorkspace, workspace_id)
+    actor = next((m for m in (workspace or {}).get("members", []) if m["user_id"] == verifiedObj["user_id"]), None)
+    target = next((m for m in (workspace or {}).get("members", []) if m["user_id"] == member_id), None)
+    if not actor or not target or not (
+        actor["role"] == "owner" and target["role"] in ("admin", "member")
+        or actor["role"] == "admin" and target["role"] == "member"
+    ):
+        raise HTTPException(status_code=403, detail="You cannot change this member's access.")
+    if len(body.tables) > 50 or any(len(columns) > 100 for columns in body.tables.values()):
+        raise HTTPException(status_code=400, detail="Select at most 50 tables and 100 columns per table.")
+    available = await run_in_threadpool(_workspace_base_columns, workspace["database"])
+    actor_scope = available if actor["role"] == "owner" else actor.get("access") or {}
+    proposed: dict[str, list[str]] = {}
+    for table, columns in body.tables.items():
+        if table not in available or table not in actor_scope or not columns or len(columns) != len(set(columns)):
+            raise HTTPException(status_code=400, detail="Select existing tables and unique columns you can access.")
+        if not set(columns).issubset(set(available[table]) & set(actor_scope[table])):
+            raise HTTPException(status_code=403, detail="You cannot grant columns outside your own access.")
+        proposed[table] = [column for column in available[table] if column in columns]
+    previous = target.get("access") or {}
+    if actor["role"] == "admin":
+        for table, columns in previous.items():
+            retained = [column for column in columns if column not in actor_scope.get(table, [])]
+            if retained:
+                proposed[table] = [
+                    column for column in available.get(table, [])
+                    if column in set(retained) | set(proposed.get(table, []))
+                ]
+    try:
+        await run_in_threadpool(_sync_member_access, workspace["database"], member_id, proposed)
+        updated = await run_in_threadpool(mongo_db.setWorkspaceMemberAccess, workspace_id, member_id, proposed)
+        if not updated:
+            raise RuntimeError("Member disappeared during access update")
+    except Exception:
+        try:
+            await run_in_threadpool(_sync_member_access, workspace["database"], member_id, previous)
+        except Exception:
+            pass
+        raise HTTPException(status_code=503, detail="Access could not be updated. Please try again.")
+    if any(set(columns) - set(proposed.get(table, [])) for table, columns in previous.items()):
+        try:
+            await run_in_threadpool(mongo_db.clearChatHistory, f"{member_id}:{workspace_id}")
+        except Exception:
+            pass
+    visible_access = proposed if actor["role"] == "owner" else {
+        table: [column for column in columns if column in actor_scope.get(table, [])]
+        for table, columns in proposed.items()
+        if table in actor_scope and any(column in actor_scope[table] for column in columns)
+    }
+    return {"status": 200, "data": {"user_id": member_id, "access": visible_access}}
 
 
 @server.delete("/workspaces/{workspace_id}/members/{member_id}")
@@ -344,9 +477,17 @@ async def remove_workspace_member(workspace_id: str, member_id: str, request: Re
         actor["role"] != "owner" and not (actor["role"] == "admin" and target["role"] == "member")
     ):
         raise HTTPException(status_code=403, detail="You cannot remove this workspace member.")
+    try:
+        await run_in_threadpool(_sync_member_access, workspace["database"], member_id, {})
+    except Exception:
+        raise HTTPException(status_code=503, detail="Member access could not be revoked. Please try again.")
     removed = await run_in_threadpool(mongo_db.removeWorkspaceMember, workspace_id, member_id)
     if not removed:
         raise HTTPException(status_code=409, detail="Member removal could not be completed.")
+    try:
+        await run_in_threadpool(mongo_db.clearChatHistory, f"{member_id}:{workspace_id}")
+    except Exception:
+        pass
     return {"status": 200, "message": "Member removed"}
 
 
@@ -363,6 +504,8 @@ async def invite_workspace_member(
     )
     if not actor or actor["role"] not in ("owner", "admin"):
         raise HTTPException(status_code=403, detail="Only workspace owners and admins can invite members.")
+    if actor["role"] == "admin" and body.role != "member":
+        raise HTTPException(status_code=403, detail="Admins can invite members only.")
     invited_email = str(body.email).lower()
     if any(m["email"] == invited_email for m in workspace["members"]):
         raise HTTPException(status_code=409, detail="This person is already a workspace member.")
@@ -414,6 +557,7 @@ async def accept_workspace_invitation(
     return {"status": 200, "data": {"workspace_id": invitation["workspace_id"]}}
 
 
+@billing.metered
 async def _prompt2query_handler(body: promptModel.PromptRequest, request: Request, verifiedObj: dict, progress=None) -> dict | falseRes.ErrRes:
     """
     Core handler (decorated separately so the decorator wraps cleanly).
@@ -429,13 +573,13 @@ async def _prompt2query_handler(body: promptModel.PromptRequest, request: Reques
     dbname = request.state.database_name
     conversation_id = request.state.conversation_id
     if progress:
-        progress("Opening your database…")
+        progress({"stage": "connect", "detail": "Opening your selected workspace database"})
 
     history_res = mongo_db.getChatHistory(user_id=conversation_id, limit=200)
     chat_history: list[dict] = history_res.get("anotherValid") or []
 
     try:
-        user_db = _open_user_database(dbname)
+        user_db = _open_request_database(request, user_id)
     except Exception as e:
         return falseRes.ErrRes(
             status=500,
@@ -451,6 +595,7 @@ async def _prompt2query_handler(body: promptModel.PromptRequest, request: Reques
             chat_history=chat_history,
             progress=progress,
             user_id=conversation_id,
+            schema_name=_request_schema_name(request, user_id),
         )
     except Exception as e:
         user_db.close()
@@ -476,6 +621,15 @@ async def _prompt2query_handler(body: promptModel.PromptRequest, request: Reques
     user_db.close()
 
     typed_response = agent_res.anotherValid if agent_res.anotherValid else {"type": "text", "response": agent_res.message}
+    validated_sql = typed_response.pop("_validated_sql", None) if isinstance(typed_response, dict) else None
+    if (agent_res.status == 200 and validated_sql and typed_response.get("type") in ("table", "graph")
+            and re.search(r"\b(?:create|build|make|save)\b.{0,60}\bdashboard\b", body.prompt, re.IGNORECASE)):
+        try:
+            dashboard = mongo_db.saveDashboard(user_id, dbname, body.prompt.strip()[:100], validated_sql, typed_response["type"])
+            typed_response["dashboard"] = dashboard
+            typed_response["starter"] = f"{typed_response.get('starter', '').rstrip()} Saved to Dashboards.".strip()
+        except Exception:
+            logging.exception("Could not save prompted dashboard")
     if isinstance(typed_response, dict) and typed_response.get("type") == "confirmation":
         pending_sql = typed_response.pop("_pending_sql", None)
         operation_data = typed_response.get("response", {})
@@ -487,6 +641,7 @@ async def _prompt2query_handler(body: promptModel.PromptRequest, request: Reques
             "action": operation_data.get("action"),
             "table": operation_data.get("table"),
             "column": operation_data.get("column"),
+            "requires_code": operation_data.get("action") in ("drop_table", "drop_view", "truncate_table", "delete_all_rows"),
         }
         try:
             if not pending_sql or not redis_client.storePendingOperation(token, pending):
@@ -495,6 +650,7 @@ async def _prompt2query_handler(body: promptModel.PromptRequest, request: Reques
             return {"status": 503, "message": "Could not prepare the confirmation request", "data": {"type": "text", "response": "Please try your request again."}}
         operation_data["token"] = token
         operation_data["details"] = pending_sql
+        operation_data["requires_code"] = pending["requires_code"]
 
     mongo_db.appendChatMessage(
         user_id=conversation_id,
@@ -543,12 +699,12 @@ async def prompt2query_stream(body: promptModel.PromptRequest, request: Request,
     loop = asyncio.get_running_loop()
     events: asyncio.Queue[str] = asyncio.Queue()
 
-    def report(message: str):
+    def report(message: dict):
         loop.call_soon_threadsafe(events.put_nowait, message)
 
     async def run_query():
         return await asyncio.to_thread(
-            lambda: asyncio.run(_prompt2query_handler(body, request, verifiedObj, progress=report))
+            lambda: asyncio.run(_prompt2query_handler(body=body, request=request, verifiedObj=verifiedObj, progress=report))
         )
 
     task = asyncio.create_task(run_query())
@@ -564,6 +720,8 @@ async def prompt2query_stream(body: promptModel.PromptRequest, request: Request,
             result = task.result()
             from fastapi.encoders import jsonable_encoder
             yield f"event: result\ndata: {json.dumps(jsonable_encoder(result))}\n\n"
+        except HTTPException as exc:
+            yield f"event: error\ndata: {json.dumps(exc.detail)}\n\n"
         except Exception:
             yield 'event: error\ndata: "The request could not be completed."\n\n'
 
@@ -576,6 +734,7 @@ async def prompt2query_stream(body: promptModel.PromptRequest, request: Request,
 
 @server.post("/summarize-result")
 @authentication_decorator(access_token)
+@billing.metered
 async def summarize_result(body: promptModel.DataSummaryRequest, request: Request, verifiedObj: dict):
     data = body.data
     if body.type == "table":
@@ -615,9 +774,12 @@ def _is_procedure_admin(token: str) -> bool:
 
 @server.post("/procedure-proposals")
 @authentication_decorator(access_token)
+@billing.metered
 async def draftProcedure(body: promptModel.ProcedureDraftRequest, request: Request, verifiedObj: dict):
     """Draft a reusable read-only query; it is never executed before admin approval."""
     user_id = str(verifiedObj.get("user_id"))
+    if request.state.workspace_role != "owner":
+        raise HTTPException(status_code=403, detail="Saved routines are managed by workspace owners.")
     dbname = request.state.database_name
     try:
         user_db = _open_user_database(dbname)
@@ -625,16 +787,27 @@ async def draftProcedure(body: promptModel.ProcedureDraftRequest, request: Reque
         return {"status": 503, "message": "Could not open your database"}
     try:
         schema = llm_agent._get_schema_context(user_db, dbname, body.request)
+        routine_prompt = f"Draft a reusable read-only query named '{body.name}' ({body.description}). Request: {body.request}"
         plan = llm_agent._generate_plan(
-            f"Draft a reusable read-only query named '{body.name}' ({body.description}). Request: {body.request}",
+            routine_prompt,
             schema,
             "No conversation history. Return a single SELECT query only.",
+            read_only=True,
         )
         sql, operation, _, _ = llm_agent._validate_sql(
             plan["sql"], _allowed_tables_from_schema(schema)
         )
         if operation != "read":
-            return {"status": 400, "message": "Only read-only SELECT routines can be proposed"}
+            plan = llm_agent._generate_plan(
+                routine_prompt, schema,
+                "No conversation history. Return a single SELECT query only.",
+                correction="A saved routine must be a read-only SELECT", read_only=True,
+            )
+            sql, operation, _, _ = llm_agent._validate_sql(
+                plan["sql"], _allowed_tables_from_schema(schema)
+            )
+            if operation != "read":
+                return {"status": 400, "message": "Only read-only SELECT routines can be proposed"}
         proposal_id = secrets.token_urlsafe(18)
         mongo_db.addProcedureProposal({
             "proposal_id": proposal_id,
@@ -655,6 +828,7 @@ async def draftProcedure(body: promptModel.ProcedureDraftRequest, request: Reque
     except ValueError as exc:
         return {"status": 400, "message": str(exc)}
     except Exception:
+        logging.exception("Saved routine draft failed")
         return {"status": 502, "message": "Could not prepare a safe routine draft"}
     finally:
         user_db.close()
@@ -717,6 +891,8 @@ async def revokeApprovedProcedure(proposal_id: str, x_procedure_admin_token: str
 @server.get("/procedures")
 @authentication_decorator(access_token)
 async def listApprovedProcedures(request: Request, verifiedObj: dict):
+    if request.state.workspace_role != "owner":
+        raise HTTPException(status_code=403, detail="Saved routines are managed by workspace owners.")
     return {"status": 200, "data": mongo_db.listApprovedProcedures(
         str(verifiedObj.get("user_id")),
         request.state.database_name,
@@ -726,6 +902,8 @@ async def listApprovedProcedures(request: Request, verifiedObj: dict):
 @server.post("/procedures/{proposal_id}/run")
 @authentication_decorator(access_token)
 async def runApprovedProcedure(proposal_id: str, request: Request, verifiedObj: dict):
+    if request.state.workspace_role != "owner":
+        raise HTTPException(status_code=403, detail="Saved routines are managed by workspace owners.")
     user_id = str(verifiedObj.get("user_id"))
     dbname = request.state.database_name
     procedure = mongo_db.getApprovedProcedure(proposal_id, user_id, dbname)
@@ -755,19 +933,134 @@ async def runApprovedProcedure(proposal_id: str, request: Request, verifiedObj: 
         user_db.close()
 
 
+@server.get("/dashboards")
+@authentication_decorator(access_token)
+async def list_dashboards(request: Request, verifiedObj: dict):
+    items = await run_in_threadpool(mongo_db.listDashboards, str(verifiedObj["user_id"]), request.state.database_name)
+    return {"status": 200, "data": items}
+
+
+@server.get("/dashboards/{dashboard_id}")
+@authentication_decorator(access_token)
+async def get_dashboard(dashboard_id: str, request: Request, verifiedObj: dict):
+    user_id = str(verifiedObj["user_id"])
+    dashboard = mongo_db.getDashboard(user_id, request.state.database_name, dashboard_id)
+    if not dashboard:
+        return {"status": 404, "message": "Dashboard not found"}
+    user_db = None
+    try:
+        user_db = _open_request_database(request, user_id)
+        schema = llm_agent._get_schema_context(user_db, request.state.database_name)
+        allowed: dict[str, set[str]] = {}
+        current = ""
+        for line in schema.splitlines():
+            if line.startswith("Table: "):
+                current = line.removeprefix("Table: ").strip().casefold()
+                allowed[current] = set()
+            elif current and line.startswith("  "):
+                allowed[current].add(line.strip().split()[0].casefold())
+        sql, operation, _, _ = llm_agent._validate_sql(dashboard["sql"], allowed, _request_schema_name(request, user_id))
+        if operation != "read":
+            return {"status": 403, "message": "Saved dashboard query is no longer read-only"}
+        rows, columns = llm_agent._execute_and_get_columns(user_db, sql)
+        if isinstance(rows, falseRes.ErrRes):
+            return {"status": 400, "message": "Dashboard query could not run against the current schema"}
+        rows = jsonable_encoder(rows)
+        result_type = dashboard["presentation"]
+        if result_type == "graph" and len(columns) >= 2:
+            try:
+                data = {"x": [row[0] for row in rows], "y": [float(row[1]) for row in rows],
+                        "x_label": columns[0], "y_label": columns[1]}
+            except (TypeError, ValueError):
+                result_type = "table"
+                data = {"columns": columns, "rows": rows}
+        else:
+            result_type = "table"
+            data = {"columns": columns, "rows": rows}
+        return {"status": 200, "data": {"dashboard_id": dashboard_id, "title": dashboard["title"],
+                "type": result_type, "response": data}}
+    except ValueError as exc:
+        return {"status": 403, "message": f"Dashboard access changed: {str(exc)[:150]}"}
+    except Exception:
+        logging.exception("Saved dashboard refresh failed")
+        return {"status": 503, "message": "Could not refresh this dashboard right now"}
+    finally:
+        if user_db:
+            user_db.close()
+
+
+@server.post("/operation-code")
+@authentication_decorator(access_token)
+async def request_operation_code(body: promptModel.OperationCodeRequest, request: Request, verifiedObj: dict):
+    """Email a short-lived approval code to the workspace owner."""
+    user_id = str(verifiedObj.get("user_id"))
+    try:
+        pending = redis_client.getPendingOperation(body.token)
+    except Exception:
+        return {"status": 503, "message": "Confirmation service is unavailable"}
+    if not pending or pending.get("user_id") != user_id or pending.get("database") != request.state.database_name:
+        return {"status": 404, "message": "This change is no longer available"}
+    if not pending.get("requires_code"):
+        return {"status": 400, "message": "This change does not need an email code"}
+    if not resend_api_key or not resend_from_email:
+        return {"status": 503, "message": "Email approval is not configured. An administrator must set RESEND_API_KEY and RESEND_FROM_EMAIL."}
+    recipient = str(verifiedObj.get("email", ""))
+    if request.state.workspace_id:
+        workspace = mongo_db.getWorkspace(request.state.workspace_id)
+        owner = next((member for member in (workspace or {}).get("members", []) if member.get("role") == "owner"), None)
+        if not owner:
+            return {"status": 503, "message": "Workspace owner email is unavailable"}
+        recipient = owner["email"]
+    if not recipient:
+        return {"status": 503, "message": "Account email is unavailable"}
+    cooldown = f"operation-code-cooldown:{body.token}"
+    if not redis_client.redisClient.set(cooldown, "1", ex=60, nx=True):
+        return {"status": 429, "message": "A code was sent recently. Please wait one minute."}
+    code = f"{secrets.randbelow(1_000_000):06d}"
+    digest = hmac.new(access_secret.encode(), f"{body.token}:{code}".encode(), hashlib.sha256).hexdigest()
+    try:
+        response = await run_in_threadpool(requests.post,
+            "https://api.resend.com/emails",
+            headers={"Authorization": f"Bearer {resend_api_key}", "Content-Type": "application/json"},
+            json={"from": resend_from_email, "to": [recipient], "subject": "Qurate destructive change approval",
+                  "text": f"Your Qurate approval code is {code}. It expires in five minutes. Only share it with the person making the reviewed change."},
+            timeout=10,
+        )
+        response.raise_for_status()
+        redis_client.storeOperationCode(body.token, digest)
+    except Exception:
+        redis_client.redisClient.delete(cooldown)
+        return {"status": 503, "message": "Could not send the approval code. Check the Resend sender and try again."}
+    local, _, domain = recipient.partition("@")
+    masked = f"{local[:2]}***@{domain}" if domain else "the workspace owner"
+    return {"status": 200, "message": f"A six-digit approval code was sent to {masked}."}
+
+
 @server.post("/confirm-operation")
 @authentication_decorator(access_token)
 async def confirm_operation(body: promptModel.ConfirmOperationRequest, request: Request, verifiedObj: dict):
     user_id = str(verifiedObj.get("user_id"))
     dbname = request.state.database_name
     try:
-        pending = redis_client.consumePendingOperation(body.token)
+        pending = redis_client.getPendingOperation(body.token)
     except Exception:
         return {"status": 503, "message": "Confirmation service is unavailable"}
     if not pending:
         return {"status": 410, "message": "This confirmation has expired or was already used"}
     if pending.get("user_id") != user_id or pending.get("database") != dbname:
         return {"status": 403, "message": "This confirmation does not belong to this account"}
+    if pending.get("requires_code"):
+        if not body.code:
+            return {"status": 428, "message": "Enter the approval code sent to the workspace owner"}
+        digest = hmac.new(access_secret.encode(), f"{body.token}:{body.code}".encode(), hashlib.sha256).hexdigest()
+        if not redis_client.verifyOperationCode(body.token, digest):
+            return {"status": 403, "message": "The approval code is incorrect or expired"}
+    try:
+        pending = redis_client.consumePendingOperation(body.token)
+    except Exception:
+        return {"status": 503, "message": "Confirmation service is unavailable"}
+    if not pending:
+        return {"status": 410, "message": "This confirmation has expired or was already used"}
 
     user_db = None
     admin_db = None
@@ -776,10 +1069,10 @@ async def confirm_operation(body: promptModel.ConfirmOperationRequest, request: 
     committed = False
     version_id = str(uuid.uuid4())
     try:
-        user_db = _open_user_database(dbname)
+        user_db = _open_request_database(request, user_id)
         user_db.cursor.execute("SELECT pg_advisory_lock(hashtext(%s))", (dbname,))
         lock_acquired = True
-        redis_client.invalidateSchemaContext(dbname)
+        redis_client.invalidateSchemaContext(getattr(user_db, "schema_cache_key", dbname))
         schema_context = llm_agent._get_schema_context(user_db, dbname)
         allowed_tables: dict[str, set[str]] = {}
         current_table = ""
@@ -789,7 +1082,12 @@ async def confirm_operation(body: promptModel.ConfirmOperationRequest, request: 
                 allowed_tables[current_table] = set()
             elif current_table and line.startswith("  "):
                 allowed_tables[current_table].add(line.strip().split()[0].casefold())
-        sql, action, table, column = llm_agent._validate_sql(pending["sql"], allowed_tables)
+        sql, action, table, column = llm_agent._validate_sql(
+            pending["sql"], allowed_tables, _request_schema_name(request, user_id),
+        )
+        scoped = request.state.workspace_role != "owner"
+        if scoped and action not in ("insert_rows", "update_rows", "delete_rows", "delete_all_rows"):
+            return {"status": 403, "message": "Members can change rows only through assigned views"}
         # sqlglot expands SERIAL/BIGSERIAL into identity syntax when the reviewed
         # SQL is serialized. Revalidating that same SQL changes the column-type
         # description, but not the statement or its target.
@@ -801,11 +1099,11 @@ async def confirm_operation(body: promptModel.ConfirmOperationRequest, request: 
         role_name, _ = _database_role(dbname)
         admin_db = _open_admin_database(dbname)
         admin_db.ensureDatabaseVersionLedger(role_name)
-        user_db.cursor.execute(
+        admin_db.cursor.execute(
             "SELECT version_id::text FROM qurate_internal.database_versions "
             "ORDER BY created_at DESC, version_id DESC LIMIT 1"
         )
-        parent_row = user_db.cursor.fetchone()
+        parent_row = admin_db.cursor.fetchone()
         parent_version_id = parent_row[0] if parent_row else None
         try:
             snapshot = snapshot_store.create(dbname, version_id)
@@ -814,16 +1112,27 @@ async def confirm_operation(body: promptModel.ConfirmOperationRequest, request: 
             return {"status": 503, "message": "Could not preserve the previous database version; no changes were made"}
 
         execution_db = user_db
-        if action == "create_table":
+        if scoped or action in ("create_table", "create_view"):
             execution_db = admin_db
         with execution_db.connection.transaction():
             execution_db.cursor.execute("SET LOCAL statement_timeout = '15s'")
             execution_db.setAuditActor(user_id)
+            if scoped:
+                member_role, schema_name, _ = member_access.member_identity(dbname, user_id, postgres_role_secret)
+                execution_db.cursor.execute(pgsql.SQL("SET LOCAL ROLE {}").format(pgsql.Identifier(member_role)))
+                execution_db.cursor.execute(pgsql.SQL("SET LOCAL search_path TO {}, pg_catalog").format(
+                    pgsql.Identifier(schema_name),
+                ))
             execution_db.cursor.execute(sql)
             affected = execution_db.cursor.rowcount
+            if scoped:
+                execution_db.cursor.execute("RESET ROLE")
+                execution_db.cursor.execute("RESET search_path")
             if action == "create_table":
                 execution_db.transferPublicTableOwner(table, _database_role(dbname)[0])
                 execution_db.ensureAuditTriggers()
+            elif action == "create_view":
+                execution_db.transferPublicRelationOwner(table, "v", _database_role(dbname)[0])
             statement_hash = hashlib.sha256(sql.encode("utf-8")).hexdigest()
             execution_db.recordOperationAudit(
                 user_id, action, table if not column else f"{table}.{column}", statement_hash
@@ -835,13 +1144,17 @@ async def confirm_operation(body: promptModel.ConfirmOperationRequest, request: 
         committed = True
         message = (
             f"Deleted {affected} rows from '{table}'." if action in ("delete_rows", "delete_all_rows") else
+            f"Removed all rows from '{table}'." if action == "truncate_table" else
             f"Added {affected} rows to '{table}'." if action == "insert_rows" else
             f"Updated {affected} rows in '{table}'." if action == "update_rows" else
             f"Created table '{table}'." if action == "create_table" else
+            f"Created view '{table}'." if action == "create_view" else
+            f"Added column '{column}' to table '{table}'." if action == "add_column" else
             f"Dropped column '{column}' from table '{table}'." if action == "drop_column" else
+            f"Dropped view '{table}'." if action == "drop_view" else
             f"Dropped table '{table}'."
         )
-        if action in ("create_table", "drop_column", "drop_table"):
+        if action in ("create_table", "create_view", "add_column", "drop_column", "drop_table", "drop_view"):
             redis_client.invalidateSchemaContext(dbname)
         mongo_db.appendChatMessage(
             user_id=request.state.conversation_id, role="assistant", content=message,
@@ -850,8 +1163,13 @@ async def confirm_operation(body: promptModel.ConfirmOperationRequest, request: 
         return {"status": 200, "message": "Operation confirmed", "data": {"type": "text", "response": message}}
     except ValueError as exc:
         return {"status": 403, "message": f"The operation failed deterministic validation: {str(exc)[:180]}"}
+    except PostgresError as exc:
+        logging.exception("Confirmed SQL failed in assigned database")
+        reason = (exc.diag.message_primary or "The database rejected the statement")[:180]
+        return {"status": 400, "message": f"The database rejected this change: {reason}. No change was applied."}
     except Exception:
-        return {"status": 400, "message": "The operation could not be completed. Please review the table and try again."}
+        logging.exception("Confirmed SQL failed")
+        return {"status": 400, "message": "The operation could not be completed. No change was applied; please review the SQL and try again."}
     finally:
         if snapshot_created and not committed:
             try:
@@ -873,6 +1191,8 @@ async def confirm_operation(body: promptModel.ConfirmOperationRequest, request: 
 @authentication_decorator(access_token)
 async def getDatabaseAudit(request: Request, verifiedObj: dict):
     """Return the authenticated user's recent database change audit entries."""
+    if request.state.workspace_role != "owner":
+        raise HTTPException(status_code=403, detail="Database audit records are available to workspace owners.")
     dbname = request.state.database_name
     admin_db = None
     try:
@@ -950,6 +1270,9 @@ async def upload_excel(request: Request, verifiedObj: dict, file: UploadFile = F
     import pandas as pd
     import io
     import re as _re
+
+    if request.state.workspace_role != "owner":
+        raise HTTPException(status_code=403, detail="Only workspace owners can import new tables.")
 
     dbname = request.state.database_name
 

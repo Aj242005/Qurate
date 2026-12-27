@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { afterLogin } from '@/lib/authNavigation';
 import { motion, useReducedMotion } from 'motion/react';
 import { useNavigate, NavLink, useSearchParams } from 'react-router';
 import { useDispatch, useSelector } from 'react-redux';
@@ -6,7 +7,6 @@ import { Mail, Lock, Eye, EyeOff, Loader2 } from 'lucide-react';
 import { loginUser, clearError } from '@/store/authSlice';
 import type { RootState, AppDispatch } from '@/store/store';
 import GradientButton from '@/components/ui/GradientButton';
-import ThemeToggle from '@/components/ui/ThemeToggle';
 import AuthScene from '@/components/auth/AuthScene';
 
 export default function Login() {
@@ -24,32 +24,22 @@ export default function Login() {
     dispatch(clearError());
     const result = await dispatch(loginUser({ email: email.trim(), password }));
     if (loginUser.fulfilled.match(result)) {
-      const next = searchParams.get('next');
-      navigate(next?.startsWith('/join?token=') ? next : '/dashboard');
+      navigate(afterLogin(searchParams.get('next')));
     }
   };
 
   return (
-    <div className="q-auth-shell">
-      <div className="q-auth-header fixed left-0 right-0 top-0 z-50 flex items-center justify-between px-6 py-4">
-        <NavLink to="/" className="focus-ring flex items-center gap-2 rounded-xl">
-          <img src="/favicon.svg" alt="Qurate" className="h-7 w-7" />
-          <span className="text-xl font-semibold tracking-[-.05em]">Qurate</span>
-        </NavLink>
-        <ThemeToggle />
-      </div>
-      <AuthScene />
-
+    <AuthScene>
       <motion.div
-        initial={{ opacity: 0, y: reduceMotion ? 0 : 24, scale: reduceMotion ? 1 : 0.98 }}
+        initial={reduceMotion ? false : { opacity: 1, y: 10 }}
         animate={{ opacity: 1, y: 0, scale: 1 }}
         transition={{ duration: reduceMotion ? 0.16 : 0.35, ease: 'easeOut' }}
         className="q-auth-form-card"
       >
-        <div className="mb-8 text-center">
-          <h1 className="text-2xl font-black tracking-[-0.02em]">Welcome back</h1>
+        <div className="mb-8">
+          <h1>Welcome <em>back</em></h1>
           <p className="mt-2 text-sm text-[var(--muted-foreground)]">
-            Sign in and keep working with your data.
+            Sign in to your workspace.
           </p>
         </div>
 
@@ -131,12 +121,12 @@ export default function Login() {
         </form>
 
         <p className="mt-6 text-center text-sm text-[var(--muted-foreground)]">
-          Do not have an account?{' '}
+          New to Qurate?{' '}
           <NavLink to={searchParams.get('next') ? `/signup?next=${encodeURIComponent(searchParams.get('next')!)}` : '/signup'} className="focus-ring rounded-md font-semibold text-[var(--primary)] hover:underline">
             Sign up
           </NavLink>
         </p>
       </motion.div>
-    </div>
+    </AuthScene>
   );
 }

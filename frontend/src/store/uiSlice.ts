@@ -15,7 +15,7 @@ function getInitialTheme(): Theme {
 }
 
 const initialState: UiState = {
-  sidebarOpen: true,
+  sidebarOpen: window.matchMedia('(min-width: 768px)').matches,
   theme: getInitialTheme(),
   voiceLanguage: 'en-US',
 };

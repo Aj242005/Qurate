@@ -27,7 +27,7 @@ export default function GradientButton({
   };
 
   const variantClasses = {
-    primary: 'bg-[var(--primary)] text-[var(--primary-foreground)] shadow-sm hover:bg-[var(--q-purple-deep)] disabled:hover:bg-[var(--primary)]',
+    primary: 'bg-[var(--primary)] text-[var(--primary-foreground)] shadow-sm hover:bg-[var(--primary-hover)] disabled:hover:bg-[var(--primary)]',
     outline: 'border border-[var(--border)] bg-[var(--card)] text-[var(--foreground)] hover:border-[var(--primary)] hover:text-[var(--primary)]',
     ghost: 'text-[var(--foreground)] hover:bg-[var(--accent)]',
   };

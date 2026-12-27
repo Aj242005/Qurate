@@ -2,6 +2,7 @@ import redis
 import os
 import time
 import json
+import hmac
 from models import userModel, falseRes, trueRes
 
 class RedisBasic:
@@ -33,6 +34,28 @@ class RedisBasic:
     def consumePendingOperation(self, token: str) -> dict | None:
         value = self.redisClient.getdel(f"pending-operation:{token}")
         return json.loads(value) if value else None
+
+    def getPendingOperation(self, token: str) -> dict | None:
+        value = self.redisClient.get(f"pending-operation:{token}")
+        return json.loads(value) if value else None
+
+    def storeOperationCode(self, token: str, digest: str) -> None:
+        self.redisClient.set(f"operation-code:{token}", digest, ex=300)
+        self.redisClient.delete(f"operation-code-attempts:{token}")
+
+    def verifyOperationCode(self, token: str, digest: str) -> bool:
+        key = f"operation-code:{token}"
+        expected = self.redisClient.get(key)
+        if not expected:
+            return False
+        attempts = self.redisClient.incr(f"operation-code-attempts:{token}")
+        self.redisClient.expire(f"operation-code-attempts:{token}", 300)
+        if attempts > 5:
+            self.redisClient.delete(key)
+            return False
+        if not hmac.compare_digest(expected, digest):
+            return False
+        return bool(self.redisClient.getdel(key))
     
     def addRefreshTokenToRedis(self, refreshToken: str, email: str) -> falseRes.ErrRes | trueRes.SuccessRes:
         try:

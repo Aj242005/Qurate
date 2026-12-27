@@ -14,3 +14,7 @@ class InvitationCreate(BaseModel):
 
 class InvitationAccept(BaseModel):
     token: str = Field(min_length=32, max_length=128)
+
+
+class MemberAccessUpdate(BaseModel):
+    tables: dict[str, list[str]] = Field(default_factory=dict)

@@ -1,4 +1,6 @@
 
+import { loginDestination } from './authNavigation';
+
 const configuredBaseUrl = import.meta.env.VITE_BASE_URL?.replace(/\/+$/, '');
 const BASE_URL = configuredBaseUrl || (import.meta.env.PROD ? '' : 'http://localhost:1008');
 
@@ -41,11 +43,12 @@ export function getActiveWorkspaceId() {
 export function setActiveWorkspaceId(workspaceId: string) {
   if (workspaceId) localStorage.setItem('qurate_active_workspace', workspaceId);
   else localStorage.removeItem('qurate_active_workspace');
+  window.dispatchEvent(new Event('qurate:workspace-changed'));
 }
 
 function workspaceHeaders(path: string): Record<string, string> {
   const workspaceId = getActiveWorkspaceId();
-  if (!workspaceId || path.startsWith('/workspaces') || path.startsWith('/invitations')) return {};
+  if (!workspaceId || path.startsWith('/workspaces') || path.startsWith('/invitations') || path.startsWith('/billing/')) return {};
   return { 'X-Workspace-Id': workspaceId };
 }
 
@@ -113,12 +116,13 @@ export async function apiFetch<T = unknown>(
     ...options.headers,
   };
 
-  if (accessToken) {
+  if (accessToken && path !== '/billing/catalog' && !path.startsWith('/billing/quote?')) {
     headers['accesstoken'] = accessToken;
   }
 
   const fetchOpts: RequestInit = {
     method: options.method || 'GET',
+    cache: 'no-store',
     headers,
   };
 
@@ -136,23 +140,14 @@ export async function apiFetch<T = unknown>(
       accessToken = getTokens().accessToken;
       headers.accesstoken = accessToken;
       res = await fetch(apiUrl(path), { ...fetchOpts, headers });
-    } else {
-      clearTokens();
-      if (path !== '/login' && path !== '/sign-up') window.location.assign('/login');
     }
   }
 
   // Handle tampered/invalid token
-  if (res.status === 401 && path !== '/login' && path !== '/sign-up') {
+  if ((res.status === 401 || res.status === 410) && path !== '/login' && path !== '/sign-up') {
     clearTokens();
-    window.location.assign('/login');
-    return { ok: false, status: 401, data: {} as T, headers: res.headers };
-  }
-
-  if (res.status === 410 && path !== '/login' && path !== '/sign-up') {
-    clearTokens();
-    window.location.assign('/login');
-    return { ok: false, status: 410, data: {} as T, headers: res.headers };
+    window.location.assign(loginDestination(window.location));
+    return { ok: false, status: res.status, data: {} as T, headers: res.headers };
   }
 
   let data: T;
@@ -250,7 +245,9 @@ export async function apiSignUp(payload: SignUpPayload) {
   });
 }
 
-export async function apiPrompt(prompt: string, onProgress?: (message: string) => void) {
+export type QueryProgress = { stage: string; detail: string };
+
+export async function apiPrompt(prompt: string, onProgress?: (message: QueryProgress) => void) {
   const fetchStream = () => fetch(apiUrl('/prompt2query/stream'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', accesstoken: getTokens().accessToken, ...workspaceHeaders('/prompt2query/stream') },
@@ -288,7 +285,11 @@ export async function apiPrompt(prompt: string, onProgress?: (message: string) =
       const data = frame.match(/^data: (.+)$/m)?.[1];
       if (!data) continue;
       const parsed = JSON.parse(data);
-      if (event === 'progress') onProgress?.(parsed);
+      if (event === 'progress') {
+        if (parsed && typeof parsed === 'object' && typeof parsed.stage === 'string' && typeof parsed.detail === 'string') {
+          onProgress?.(parsed as QueryProgress);
+        }
+      }
       if (event === 'result') result = parsed as PromptResponse;
       if (event === 'error') throw new Error(String(parsed));
     }
@@ -299,17 +300,44 @@ export async function apiPrompt(prompt: string, onProgress?: (message: string) =
 }
 
 export async function apiSummarizeResult(type: 'table' | 'graph', starter: string, data: unknown) {
-  return apiFetch<{ status: number; message: string; anotherValid?: { summary?: string } }>(
+  return apiFetch<{ status: number; message: string; detail?: string; anotherValid?: { summary?: string } }>(
     '/summarize-result',
     { method: 'POST', body: { type, starter, data } },
   );
 }
 
-export async function apiConfirmOperation(token: string) {
+export async function apiConfirmOperation(token: string, code?: string) {
   return apiFetch<{ status: number; message: string; data?: { type: 'text'; response: string } }>(
     '/confirm-operation',
-    { method: 'POST', body: { token } },
+    { method: 'POST', body: { token, code } },
   );
+}
+
+export async function apiRequestOperationCode(token: string) {
+  return apiFetch<{ status: number; message: string }>(
+    '/operation-code', { method: 'POST', body: { token } },
+  );
+}
+
+export interface SavedDashboard {
+  dashboard_id: string;
+  title: string;
+  presentation: 'table' | 'graph';
+}
+
+export interface SavedDashboardResult {
+  dashboard_id: string;
+  title: string;
+  type: 'table' | 'graph';
+  response: unknown;
+}
+
+export async function apiListDashboards() {
+  return apiFetch<{ status: number; data: SavedDashboard[] }>('/dashboards');
+}
+
+export async function apiGetDashboard(id: string) {
+  return apiFetch<{ status: number; message?: string; data?: SavedDashboardResult }>(`/dashboards/${encodeURIComponent(id)}`);
 }
 
 export async function apiChatHistory() {

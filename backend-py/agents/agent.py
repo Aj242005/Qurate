@@ -10,6 +10,7 @@ from models import falseRes, trueRes
 import json
 import math
 import hashlib
+import time
 
 SQL_GENERATION_SYSTEM = """You are an expert PostgreSQL query generator for the Qurate platform.
 
@@ -22,13 +23,13 @@ Return ONLY one JSON object with exactly these keys:
 {"sql":"one supported SQL statement or empty string","presentation":"table|graph|text","response_starter":"one short, friendly sentence"}
 
 Rules:
-- Generate one SELECT, CREATE TABLE, INSERT ... VALUES, UPDATE ... WHERE, DELETE, DROP TABLE, or ALTER TABLE ... DROP COLUMN statement only. Never generate TRUNCATE, arbitrary DDL, or multiple statements.
+- Generate one SQL statement for this workspace: SELECT, CREATE TABLE or VIEW, INSERT, UPDATE, DELETE, TRUNCATE TABLE, DROP TABLE or VIEW, or ALTER TABLE to add/drop one column. Never generate multiple statements or server/role commands.
 - CREATE TABLE must use a new public table name and explicit columns. Supported types are SMALLINT, INTEGER, BIGINT, SERIAL, BIGSERIAL, REAL, DOUBLE PRECISION, TEXT, BOOLEAN, DATE, UUID, JSON, JSONB, BYTEA, TIMESTAMP, TIME, NUMERIC/DECIMAL, VARCHAR, and CHAR (including precision where applicable). Supported column constraints are NOT NULL, PRIMARY KEY, UNIQUE, literal DEFAULT values, standard integer GENERATED [ALWAYS|BY DEFAULT] AS IDENTITY, and CHECK constraints over that column using literal comparisons or IN lists. Do not use foreign keys, generated expressions, custom identity sequence options, table-level constraints, or function-based defaults.
-- DELETE must target one table. DROP TABLE and DROP COLUMN must target one table/object without CASCADE.
+- DELETE and TRUNCATE must target one table. DROP TABLE, DROP VIEW, and ALTER TABLE must target one object without CASCADE. A view must be a simple SELECT over supplied tables.
 - INSERT must use an explicit column list. Omit identity columns so PostgreSQL assigns them; omit unspecified optional columns. Values may be literals, DEFAULT, CURRENT_DATE, or CURRENT_TIMESTAMP. UPDATE must have a WHERE clause and may use those same simple values. Do not use RETURNING or ON CONFLICT.
 - Use only column names actually listed for the target table. If the user asks for a due date, store it in an existing date/timestamp column. Use CURRENT_TIMESTAMP for an existing created_at/updated_at column when it has no default.
 - Every data write and destructive operation will be shown to the user and require explicit confirmation before execution.
-- Use "graph" only when the user asks for a chart/graph; otherwise use "table" for data results and "text" for clarification.
+- Use "graph" when the user asks for a chart, graph, or dashboard and the query returns one label and one numeric value. Otherwise use "table" for data results and "text" for clarification.
 - response_starter should be clear, friendly, and in the user's language. Do not claim findings before seeing results.
 - If clarification is needed, set sql to an empty string, presentation to "text", and put the question in response_starter.
 - Use only the supplied schema. Never use system catalogs, file access, external connections, or side-effecting functions.
@@ -51,6 +52,14 @@ def _simple_write_value(value: exp.Expression) -> bool:
         return True
     if isinstance(value, exp.Var) and value.name.upper() == "DEFAULT":
         return True
+    if isinstance(value, exp.Cast):
+        return isinstance(value.this, (exp.Literal, exp.Null)) and value.to.sql(dialect="postgres").upper() in (
+            "DATE", "TIMESTAMP", "TIMESTAMP WITH TIME ZONE", "TIME", "TIME WITH TIME ZONE",
+            "INTEGER", "BIGINT", "SMALLINT", "NUMERIC", "DECIMAL", "REAL", "DOUBLE PRECISION",
+            "TEXT", "BOOLEAN", "UUID",
+        )
+    if isinstance(value, exp.StrToDate):
+        return isinstance(value.this, exp.Literal) and isinstance(value.args.get("format"), exp.Literal)
     return isinstance(value, exp.Anonymous) and value.name.upper() == "NOW" and not value.expressions
 
 
@@ -67,24 +76,35 @@ class OpenRouterChat:
 
     def invoke(self, messages: list[tuple[str, str]]):
         role_map = {"system": "system", "human": "user", "ai": "assistant"}
-        response = requests.post(
-            "https://openrouter.ai/api/v1/chat/completions",
-            headers={
-                "Authorization": f"Bearer {self.api_key}",
-                "Content-Type": "application/json",
-                "HTTP-Referer": os.getenv("OPENROUTER_SITE_URL", "http://localhost"),
-                "X-Title": os.getenv("OPENROUTER_APP_NAME", "Qurate"),
-            },
-            json={
-                "model": self.model,
-                "messages": [
-                    {"role": role_map.get(role, "user"), "content": content}
-                    for role, content in messages
-                ],
-                "temperature": 0.7,
-            },
-            timeout=60,
-        )
+        for attempt in range(2):
+            try:
+                response = requests.post(
+                    "https://openrouter.ai/api/v1/chat/completions",
+                    headers={
+                        "Authorization": f"Bearer {self.api_key}",
+                        "Content-Type": "application/json",
+                        "HTTP-Referer": os.getenv("OPENROUTER_SITE_URL", "http://localhost"),
+                        "X-Title": os.getenv("OPENROUTER_APP_NAME", "Qurate"),
+                    },
+                    json={
+                        "model": self.model,
+                        "messages": [
+                            {"role": role_map.get(role, "user"), "content": content}
+                            for role, content in messages
+                        ],
+                        "temperature": 0,
+                    },
+                    timeout=60,
+                )
+            except (requests.Timeout, requests.ConnectionError):
+                if attempt:
+                    raise
+                time.sleep(0.5)
+                continue
+            if response.status_code in (429, 500, 502, 503, 504) and attempt == 0:
+                time.sleep(0.5)
+                continue
+            break
         response.raise_for_status()
         return type("ChatResponse", (), {"text": response.json()["choices"][0]["message"]["content"]})()
 
@@ -168,6 +188,8 @@ class Agent:
         tables, documents = self._schema_documents(context)
         if not documents:
             return context
+        if len(tables) == 1 and len(documents) <= 81:
+            return context
         write_intent = bool(re.search(
             r"\b(add|insert|save|record|create|update|edit|change|delete|remove|drop|alter|set)\b",
             user_prompt.casefold(),
@@ -214,6 +236,9 @@ class Agent:
             table_scores[table] = max(score, table_scores.get(table, float("-inf")))
             if item["kind"] == "column":
                 selected[table].add(item["column"])
+        if write_intent and not selected and len(tables) <= 4:
+            selected = {table: set() for table in tables}
+            table_scores = {table: 0.0 for table in tables}
         for table in selected:
             if write_intent:
                 selected[table].update(line.strip().split()[0] for line in tables[table])
@@ -237,6 +262,8 @@ class Agent:
     def retrieve_conversation_context(
         self, user_id: str, user_prompt: str, chat_history: list[dict]
     ) -> str:
+        if len(chat_history) <= 10:
+            return self._build_history_string(chat_history)
         if not self._vector_store or not chat_history:
             return self._build_history_string(chat_history)
         try:
@@ -293,11 +320,12 @@ class Agent:
         Queries information_schema to get all user tables + columns.
         Returns a readable string for the LLM prompt.
         """
+        cache_key = getattr(postgres_client, "schema_cache_key", dbname)
         if self._schema_cache:
             try:
-                cached = self._schema_cache.getSchemaContext(dbname)
+                cached = self._schema_cache.getSchemaContext(cache_key)
                 if cached:
-                    return self._retrieve_schema_context(cached, dbname, user_prompt) if user_prompt else cached
+                    return self._retrieve_schema_context(cached, cache_key, user_prompt) if user_prompt else cached
             except Exception:
                 pass
         schema_query = """
@@ -310,7 +338,7 @@ class Agent:
             JOIN information_schema.columns c
                 ON t.table_name = c.table_name
                 AND t.table_schema = c.table_schema
-            WHERE t.table_schema = 'public'
+            WHERE t.table_schema = current_schema()
             ORDER BY t.table_name, c.ordinal_position;
         """
         result = postgres_client.executeQuery(schema_query)
@@ -334,11 +362,11 @@ class Agent:
         context = "\n".join(lines) if lines else "No tables found."
         if self._schema_cache:
             try:
-                self._schema_cache.setSchemaContext(dbname, context)
+                self._schema_cache.setSchemaContext(cache_key, context)
             except Exception:
                 pass
         if user_prompt:
-            return self._retrieve_schema_context(context, dbname, user_prompt)
+            return self._retrieve_schema_context(context, cache_key, user_prompt)
         return context
 
     @staticmethod
@@ -377,6 +405,8 @@ class Agent:
         schema_context: str,
         history_string: str,
         correction: str = "",
+        read_only: bool = False,
+        scoped_views: bool = False,
     ) -> dict:
         human_msg = (
             f"Database schema:\n{schema_context}\n\n"
@@ -386,7 +416,15 @@ class Agent:
         if correction:
             human_msg += f"\n\nPrevious SQL was rejected: {correction}. Use only the listed columns and return a corrected JSON plan."
         messages = [
-            ("system", SQL_GENERATION_SYSTEM),
+            ("system", SQL_GENERATION_SYSTEM + (
+                "\nFor this routine proposal, return one read-only SELECT only. "
+                "Do not return INSERT, UPDATE, DELETE, DDL, or an empty SQL string."
+                if read_only else ""
+            ) + (
+                "\nThis member can access only the listed views. Use unqualified view names. "
+                "Only SELECT, INSERT, UPDATE, or DELETE are available; do not create, alter, drop, or truncate."
+                if scoped_views else ""
+            )),
             ("human", human_msg),
         ]
         result = self._llm.invoke(messages)
@@ -406,7 +444,9 @@ class Agent:
         return plan
 
     @staticmethod
-    def _validate_sql(sql: str, allowed_tables: dict[str, set[str]]) -> tuple[str, str, str, str | None]:
+    def _validate_sql(
+        sql: str, allowed_tables: dict[str, set[str]], schema_name: str = "public",
+    ) -> tuple[str, str, str, str | None]:
         """Accept one read query or narrowly scoped, confirmable write."""
         if not sql or len(sql) > 10_000:
             raise ValueError("The SQL statement is empty or exceeds the size limit")
@@ -459,6 +499,21 @@ class Agent:
                 if len(cells) != len(columns) or any(not _simple_write_value(cell) for cell in cells):
                     raise ValueError("INSERT values must be literals, DEFAULT, or the current date/time")
             kind, detail = "insert_rows", ", ".join(columns)
+        elif isinstance(query, exp.Create) and query.kind == "VIEW":
+            if (
+                not isinstance(query.this, exp.Table) or not isinstance(query.expression, exp.Select)
+                or query.args.get("replace") or query.args.get("exists")
+                or query.args.get("properties") or query.args.get("temporary")
+                or query.expression.find(exp.Subquery)
+                or query.expression.find(exp.Into) or query.expression.args.get("locks")
+                or any(isinstance(node, (exp.Insert, exp.Update, exp.Delete, exp.Create, exp.Drop, exp.Alter))
+                       for node in query.expression.walk())
+            ):
+                raise ValueError("CREATE VIEW requires a new view and one safe SELECT")
+            target = query.this
+            if not re.fullmatch(r"[a-z][a-z0-9_]{0,62}", target.name) or len(tables) < 2:
+                raise ValueError("A view needs a simple name and a source table")
+            kind, detail = "create_view", ", ".join(table.name for table in tables if table is not target)
         elif isinstance(query, exp.Create):
             target_expr = query.this
             if (
@@ -556,10 +611,34 @@ class Agent:
                     raise ValueError("UPDATE may only use columns from its target table")
             kind, detail = "update_rows", ", ".join(set_columns)
         elif isinstance(query, exp.Drop):
-            if query.kind != "TABLE" or query.args.get("cascade") or len(tables) != 1:
-                raise ValueError("Only DROP TABLE for one table without CASCADE can be confirmed")
-            kind, target = "drop_table", tables[0]
+            if query.kind not in ("TABLE", "VIEW") or query.args.get("cascade") or len(tables) != 1:
+                raise ValueError("Only one public table or view can be dropped without CASCADE")
+            kind, target = ("drop_view" if query.kind == "VIEW" else "drop_table"), tables[0]
             detail = None
+        elif isinstance(query, exp.TruncateTable):
+            if len(tables) != 1 or query.args.get("option") or query.args.get("partition"):
+                raise ValueError("TRUNCATE must target one table without CASCADE")
+            kind, target, detail = "truncate_table", tables[0], None
+        elif isinstance(query, exp.Alter) and len(query.actions) == 1 and isinstance(query.actions[0], exp.ColumnDef):
+            if query.kind != "TABLE" or query.args.get("cascade") or not isinstance(query.this, exp.Table):
+                raise ValueError("Only one column can be added to a public table")
+            target = query.this
+            definition = query.actions[0]
+            column = definition.this.name
+            type_sql = definition.kind.sql(dialect="postgres").upper()
+            safe_type = re.compile(r"(?:SMALLINT|SMALLSERIAL|SERIAL|BIGSERIAL|INTEGER|INT|BIGINT|REAL|DOUBLE PRECISION|TEXT|BOOLEAN|DATE|UUID|JSON|JSONB|BYTEA|TIMESTAMP(?: WITH(?:OUT)? TIME ZONE)?|TIME(?: WITH(?:OUT)? TIME ZONE)?|(?:NUMERIC|DECIMAL)(?:\(\d+(?:,\s*\d+)?\))?|(?:VARCHAR|CHARACTER VARYING|CHAR)(?:\(\d+\))?)")
+            if not re.fullmatch(r"[a-z][a-z0-9_]{0,62}", column) or not safe_type.fullmatch(type_sql):
+                raise ValueError("Use a simple column name and supported PostgreSQL type")
+            for constraint in definition.args.get("constraints", []):
+                constraint_kind = constraint.args.get("kind")
+                if isinstance(constraint_kind, exp.NotNullColumnConstraint):
+                    continue
+                if isinstance(constraint_kind, exp.DefaultColumnConstraint) and _simple_write_value(constraint_kind.this):
+                    continue
+                raise ValueError("Added columns support only NOT NULL and simple DEFAULT constraints")
+            if column.casefold() in allowed_tables.get(target.name.casefold(), set()):
+                raise ValueError("The column already exists")
+            kind, detail = "add_column", column
         elif isinstance(query, exp.Alter):
             actions = query.actions
             if (
@@ -581,13 +660,13 @@ class Agent:
             raise ValueError("This SQL operation is not supported")
 
         for table in tables:
-            if table.catalog or (table.db and table.db.casefold() != "public"):
-                raise ValueError("Queries may only reference tables in the user's public schema")
-            if kind == "create_table" and table is target:
+            if table.catalog or (table.db and table.db.casefold() != schema_name.casefold()):
+                raise ValueError("Queries may only reference tables in the assigned schema")
+            if kind in ("create_table", "create_view") and table is target:
                 continue
             if table.name.casefold() not in allowed_tables and table.name.casefold() not in ctes:
                 raise ValueError(f"Table '{table.name}' is not in the user's public schema")
-        safe_functions = {"ABS", "AND", "AVG", "COALESCE", "COUNT", "CURRENT_DATE", "CURRENT_TIMESTAMP", "DATE_TRUNC", "EXTRACT", "GREATEST", "LEAST", "LOWER", "MAX", "MIN", "NOT", "NOW", "NULLIF", "OR", "ROUND", "SUM", "UPPER"}
+        safe_functions = {"ABS", "AND", "AVG", "CAST", "COALESCE", "COUNT", "CURRENT_DATE", "CURRENT_TIMESTAMP", "DATE_TRUNC", "EXTRACT", "GREATEST", "LEAST", "LOWER", "MAX", "MIN", "NOT", "NOW", "NULLIF", "OR", "ROUND", "STR_TO_DATE", "SUM", "UPPER"}
         if any(node.sql_name().upper() not in safe_functions for node in query.find_all(exp.Func)):
             raise ValueError("This query uses a function that is not on the safe allowlist")
         if isinstance(query, exp.Query) and query.find(exp.Into):
@@ -606,6 +685,7 @@ class Agent:
         chat_history: list[dict] | None = None,
         progress=None,
         user_id: str = "",
+        schema_name: str = "public",
     ) -> trueRes.SuccessRes | falseRes.ErrRes:
         """
         Full pipeline:
@@ -622,8 +702,9 @@ class Agent:
             schema_context = self._get_schema_context(postgres_client, user_dbname, user_prompt)
             if progress:
                 names = re.findall(r"(?m)^Table: ([a-zA-Z0-9_]+)$", schema_context)
+                column_count = sum(line.startswith("  ") for line in schema_context.splitlines())
                 progress({"stage": "schema_ready", "detail": (
-                    f"Using schema for {', '.join(names[:3])}" if names else "No matching tables found"
+                    f"Using {', '.join(names[:3])} ({column_count} columns)" if names else "No matching tables found"
                 )})
 
             if progress:
@@ -634,7 +715,10 @@ class Agent:
             )
             if progress:
                 progress({"stage": "plan", "detail": "OpenRouter is preparing SQL from the selected schema"})
-            plan = self._generate_plan(user_prompt, schema_context, history_string)
+            plan = self._generate_plan(
+                user_prompt, schema_context, history_string,
+                **({"scoped_views": True} if schema_name != "public" else {}),
+            )
             if not plan["sql"].strip():
                 return trueRes.SuccessRes(
                     status=200,
@@ -642,33 +726,98 @@ class Agent:
                     anotherValid={"type": "text", "response": plan["response_starter"]}
                 )
 
+            # Retrieval limits what reaches the model. Authorization must use the
+            # complete live schema: a relevant table can be absent from top-k.
+            validation_context = self._get_schema_context(postgres_client, user_dbname)
             allowed_tables: dict[str, set[str]] = {}
             current_table = ""
-            for line in schema_context.splitlines():
+            for line in validation_context.splitlines():
                 if line.startswith("Table: "):
                     current_table = line.removeprefix("Table: ").strip().casefold()
                     allowed_tables[current_table] = set()
                 elif current_table and line.startswith("  "):
                     allowed_tables[current_table].add(line.strip().split()[0].casefold())
             try:
-                sql, operation, table, column = self._validate_sql(plan["sql"], allowed_tables)
+                sql, operation, table, column = self._validate_sql(plan["sql"], allowed_tables, schema_name)
             except ValueError as exc:
+                error = exc
+                repairable = str(exc).startswith((
+                    "INSERT must name valid columns", "UPDATE references a column outside",
+                    "UPDATE condition references a column outside", "Table '",
+                ))
+                if repairable:
+                    full_context = self._get_schema_context(postgres_client, user_dbname)
+                    target_context = self._target_schema_context(full_context, plan["sql"])
+                    if target_context:
+                        original_statement = sqlglot.parse_one(plan["sql"], read="postgres")
+                        expected_action = "insert_rows" if isinstance(original_statement, exp.Insert) else "update_rows"
+                        target_table, _ = self._schema_documents(target_context)
+                        target_allowed = {
+                            name.casefold(): {line.split()[0].casefold() for line in lines}
+                            for name, lines in target_table.items()
+                        }
+                        if progress:
+                            progress({"stage": "repair", "detail": "Checking every column of the target table"})
+                        try:
+                            sql, operation, table, column = self._validate_sql(plan["sql"], target_allowed, schema_name)
+                        except ValueError:
+                            try:
+                                plan = self._generate_plan(
+                                    user_prompt, target_context, history_string, correction=str(exc),
+                                    **({"scoped_views": True} if schema_name != "public" else {}),
+                                )
+                                sql, operation, table, column = self._validate_sql(plan["sql"], target_allowed, schema_name)
+                            except ValueError as retry_error:
+                                error = retry_error
+                            else:
+                                error = None
+                        else:
+                            error = None
+                        if error is None and (operation, table) != (expected_action, next(iter(target_allowed))):
+                            error = ValueError("The corrected SQL changed the requested operation or table")
+                        if error is None:
+                            allowed_tables = target_allowed
+                if error is not None:
+                    return falseRes.ErrRes(
+                        status=403,
+                        message=str(error),
+                        anotherValid={"type": "text", "response": f"I could not safely prepare that database operation: {str(error)[:180]}"}
+                    )
+
+            if schema_name != "public" and operation not in (
+                "read", "insert_rows", "update_rows", "delete_rows", "delete_all_rows",
+            ):
                 return falseRes.ErrRes(
-                    status=403,
-                    message=str(exc),
-                    anotherValid={"type": "text", "response": f"I could not safely prepare that database operation: {str(exc)[:180]}"}
+                    status=403, message="This member can work only with assigned views",
+                    anotherValid={"type": "text", "response": "You can read or change rows in the views assigned to you. Ask an owner or admin for schema changes."},
                 )
 
+            if progress:
+                if operation == "read":
+                    source_names = list(dict.fromkeys(
+                        node.name for node in sqlglot.parse_one(sql, read="postgres").find_all(exp.Table)
+                    ))
+                    detail = f"Validated SELECT on {', '.join(source_names[:3])}" if source_names else "Validated read-only SQL"
+                else:
+                    detail = f"Validated {operation.replace('_', ' ')} on {table}"
+                progress({"stage": "checked", "detail": detail})
+
             if operation != "read":
+                if progress:
+                    progress({"stage": "review", "detail": f"Ready for your review: {operation.replace('_', ' ')} on {table}"})
                 target = f"column '{column}' in " if column else ""
                 description = (
                     f"Delete rows from '{table}' matching the requested condition?"
                     if operation == "delete_rows" else
                     f"Delete ALL rows from table '{table}'?" if operation == "delete_all_rows" else
+                    f"Remove ALL rows from table '{table}'?" if operation == "truncate_table" else
                     f"Add rows to table '{table}'?" if operation == "insert_rows" else
                     f"Update matching rows in table '{table}'?" if operation == "update_rows" else
                     f"Create table '{table}' with {column}?" if operation == "create_table" else
+                    f"Create view '{table}' from {column}?" if operation == "create_view" else
+                    f"Add column '{column}' to table '{table}'?" if operation == "add_column" else
                     f"Permanently drop table '{table}'?" if operation == "drop_table" else
+                    f"Permanently drop view '{table}'?" if operation == "drop_view" else
                     f"Permanently drop column '{column}' from table '{table}'?"
                 )
                 return trueRes.SuccessRes(
@@ -682,7 +831,7 @@ class Agent:
                 )
 
             if progress:
-                progress("Running your query…")
+                progress({"stage": "execute", "detail": "Running checked SQL with read-only access"})
             rows, columns = self._execute_and_get_columns(postgres_client, sql)
             if isinstance(rows, falseRes.ErrRes):
                 return falseRes.ErrRes(
@@ -693,7 +842,7 @@ class Agent:
 
             rows = jsonable_encoder(rows)
             if progress:
-                progress("Preparing your results…")
+                progress({"stage": "result", "detail": f"Preparing {len(rows)} returned row{'s' if len(rows) != 1 else ''}"})
             presentation = plan["presentation"]
             if presentation == "graph" and len(columns) >= 2:
                 try:
@@ -713,6 +862,7 @@ class Agent:
                 "type": presentation,
                 "response": response,
                 "starter": plan["response_starter"],
+                "_validated_sql": sql,
             }
 
             return trueRes.SuccessRes(
@@ -721,6 +871,23 @@ class Agent:
                 anotherValid=formatted
             )
 
+        except requests.RequestException as exc:
+            # Keep upstream response bodies, account IDs and credentials out of chat.
+            # A provider 401/404 must not be mistaken for a Qurate session failure.
+            code = exc.response.status_code if exc.response is not None else None
+            if code == 404:
+                detail = "The configured OpenRouter model is unavailable. Ask your administrator to check the selected model."
+            elif code in (401, 402, 403):
+                detail = "OpenRouter denied access. Ask your administrator to check the model settings and account."
+            elif code == 429:
+                detail = "The model is receiving too many requests. Please try again in a minute."
+            else:
+                detail = "The model service could not complete the request. Please try again shortly."
+            return falseRes.ErrRes(
+                status=503,
+                message="Model service unavailable",
+                anotherValid={"type": "text", "response": detail},
+            )
         except SchemaRetrievalError:
             return falseRes.ErrRes(
                 status=503,

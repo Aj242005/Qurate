@@ -8,6 +8,26 @@
 #   docker compose logs -f backend  (tail backend logs)
 # ═══════════════════════════════════════════════════════════════
 
+# These services read database settings from the shared env file. Keep API
+# credentials out of their processes, including child pg_dump/pg_restore calls.
+x-no-api-secrets: &no-api-secrets
+  DODO_PAYMENTS_API_KEY: ""
+  DODO_WEBHOOK_KEY: ""
+  MONGO_URI: ""
+  OPENROUTER_API_KEY: ""
+  ACCESS_TOKEN_SECRET_KEY: ""
+  REFRESH_TOKEN_SECRET_KEY: ""
+  REFRESH_TOKNE_SECRET_KEY: ""
+  PROCEDURE_ADMIN_TOKEN: ""
+  RESEND_API_KEY: ""
+  SMTP_USERNAME: ""
+  SMTP_PASSWORD: ""
+
+x-postgres-env: &postgres-env
+  <<: *no-api-secrets
+  POSTGRES_APP_ROLE_SECRET: ""
+  SNAPSHOT_ENCRYPTION_KEY: ""
+
 services:
   postgres-wal-init:
     image: postgres:16-alpine
@@ -25,6 +45,7 @@ services:
     restart: unless-stopped
     env_file:
       - ./backend-py/.env
+    environment: *postgres-env
     command:
       - postgres
       - -c
@@ -58,6 +79,7 @@ services:
     network_mode: "service:postgres"
     env_file:
       - ./backend-py/.env
+    environment: *postgres-env
     volumes:
       - pgbackup:/backups
       - pgwal:/wal_archive
@@ -95,6 +117,7 @@ services:
     env_file:
       - ./backend-py/.env
     environment:
+      <<: *no-api-secrets
       POSTGRES_HOST: postgres
       SNAPSHOT_DIR: /snapshots
       SNAPSHOT_PORT: 8765

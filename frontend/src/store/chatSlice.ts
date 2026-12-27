@@ -1,5 +1,5 @@
 import { createSlice, createAsyncThunk, type PayloadAction } from '@reduxjs/toolkit';
-import { apiPrompt, apiChatHistory, apiClearHistory, clearTokens } from '@/lib/api';
+import { apiPrompt, apiChatHistory, apiClearHistory, clearTokens, type QueryProgress } from '@/lib/api';
 
 export interface ChatMessage {
   id: string;
@@ -13,14 +13,14 @@ export interface ChatMessage {
 interface ChatState {
   messages: ChatMessage[];
   isLoading: boolean;
-  progress: string;
+  progress: QueryProgress[];
   error: string | null;
 }
 
 const initialState: ChatState = {
   messages: [],
   isLoading: false,
-  progress: '',
+  progress: [],
   error: null,
 };
 
@@ -303,27 +303,28 @@ const chatSlice = createSlice({
     clearMessages(state) {
       state.messages = [];
     },
-    setProgress(state, action: PayloadAction<string>) {
-      state.progress = action.payload;
+    setProgress(state, action: PayloadAction<QueryProgress>) {
+      state.progress.push(action.payload);
+      if (state.progress.length > 8) state.progress.shift();
     },
   },
   extraReducers: (builder) => {
     builder
       .addCase(sendPrompt.pending, (state) => {
         state.isLoading = true;
-        state.progress = 'Starting your request…';
+        state.progress = [{ stage: 'start', detail: 'Starting your request' }];
         state.error = null;
       })
       .addCase(sendPrompt.fulfilled, (state, action) => {
         state.isLoading = false;
-        state.progress = '';
+        state.progress = [];
         if (action.payload) {
           state.messages.push(action.payload);
         }
       })
       .addCase(sendPrompt.rejected, (state, action) => {
         state.isLoading = false;
-        state.progress = '';
+        state.progress = [];
         state.error = action.payload as string;
         // Show the error as a chat message so the user sees feedback
         state.messages.push({

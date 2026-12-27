@@ -20,3 +20,5 @@ psycopg[binary]
 psycopg2-binary
 openpyxl
 python-multipart
+standardwebhooks==1.4.2
+Babel==2.19.0

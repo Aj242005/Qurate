@@ -31,16 +31,16 @@ export default function TextMessage({ content, role }: TextMessageProps) {
       <div
         className={`group relative max-w-[86%] rounded-2xl px-4 py-3 text-sm leading-relaxed ${
           role === 'user'
-            ? 'rounded-tr-md bg-[var(--primary)] text-white'
+            ? 'rounded-tr-md bg-[var(--primary)] text-[var(--primary-foreground)]'
             : 'rounded-tl-md border border-[var(--border)] bg-[var(--card)] text-[var(--foreground)]'
         }`}
       >
-        <p className="whitespace-pre-wrap">{content}</p>
+        <p className="whitespace-pre-wrap wrap-anywhere">{content}</p>
 
         {role === 'assistant' && (
           <button
             onClick={speak}
-            className="focus-ring absolute -bottom-3 right-2 flex h-7 w-7 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--card)] opacity-0 transition-opacity group-hover:opacity-100"
+            className="focus-ring absolute -bottom-3 right-2 flex h-7 w-7 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--card)] opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100"
             title="Read aloud"
             aria-label="Read assistant response aloud"
           >

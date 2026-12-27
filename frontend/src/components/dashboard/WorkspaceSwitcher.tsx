@@ -4,8 +4,9 @@ import { Check, Copy, Plus, Users, X } from 'lucide-react';
 import { apiFetch, getActiveWorkspaceId, setActiveWorkspaceId } from '@/lib/api';
 import { clearMessages, fetchChatHistory } from '@/store/chatSlice';
 import type { AppDispatch, RootState } from '@/store/store';
+import MemberAccessEditor, { type MemberAccess } from './MemberAccessEditor';
 
-type Member = { user_id: string; email: string; role: 'owner' | 'admin' | 'member' };
+type Member = { user_id: string; email: string; role: 'owner' | 'admin' | 'member'; access?: MemberAccess };
 type Workspace = { workspace_id: string; name: string; members: Member[] };
 type Envelope<T> = { status: number; data?: T; detail?: string };
 
@@ -23,6 +24,7 @@ export default function WorkspaceSwitcher() {
   const [emailSent, setEmailSent] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [accessMemberId, setAccessMemberId] = useState('');
 
   useEffect(() => {
     let mounted = true;
@@ -42,11 +44,14 @@ export default function WorkspaceSwitcher() {
 
   const active = workspaces.find((item) => item.workspace_id === activeId);
   const role = active?.members.find((member) => member.user_id === user?.user_id)?.role;
+  const accessMember = active?.members.find((member) => member.user_id === accessMemberId);
 
   function switchWorkspace(id: string) {
     if (queryRunning) return;
     setActiveWorkspaceId(id);
     setActiveId(id);
+    setAccessMemberId('');
+    setInviteRole('member');
     dispatch(clearMessages());
     dispatch(fetchChatHistory());
   }
@@ -103,6 +108,7 @@ export default function WorkspaceSwitcher() {
         { method: 'DELETE' },
       );
       if (!res.ok || res.data?.status !== 200) throw new Error(res.data?.detail || 'Could not remove this member.');
+      setAccessMemberId('');
       setWorkspaces((current) => current.map((item) => item.workspace_id === active.workspace_id
         ? { ...item, members: item.members.filter((entry) => entry.user_id !== member.user_id) }
         : item));
@@ -126,11 +132,12 @@ export default function WorkspaceSwitcher() {
     {open && <div className="fixed inset-0 z-[80] flex items-center justify-center bg-[#07131dcc] p-4" onMouseDown={(event) => { if (event.target === event.currentTarget) setOpen(false); }}>
       <div role="dialog" aria-modal="true" aria-labelledby="workspace-dialog-title" className="max-h-[90vh] w-full max-w-lg overflow-y-auto border border-[var(--border)] bg-[var(--card)] p-6 text-[var(--foreground)] shadow-2xl md:p-8">
         <div className="flex items-start justify-between gap-4"><div><p className="text-xs font-semibold uppercase tracking-[.16em] text-[var(--muted-foreground)]">Qurate / Teams</p><h2 id="workspace-dialog-title" className="mt-2 text-3xl font-semibold tracking-[-.05em]">Workspaces</h2></div><button type="button" aria-label="Close workspace manager" onClick={() => setOpen(false)} className="focus-ring flex h-10 w-10 items-center justify-center hover:bg-[var(--accent)]"><X size={19} /></button></div>
-        <p className="mt-3 text-sm leading-6 text-[var(--muted-foreground)]">A team workspace has its own database. Members can query and change data after the usual checks and confirmation.</p>
+        <p className="mt-3 text-sm leading-6 text-[var(--muted-foreground)]">Owners assign access to admins and members. Admins can assign members a subset of their own tables and columns. Changes still need confirmation.</p>
         <div className="mt-6 border-t border-[var(--border)] pt-5"><h3 className="text-sm font-semibold">Your workspaces</h3><div className="mt-3 space-y-2">{workspaces.length ? workspaces.map((item) => <button type="button" key={item.workspace_id} onClick={() => switchWorkspace(item.workspace_id)} className="focus-ring flex min-h-12 w-full items-center justify-between border border-[var(--border)] px-3 text-left text-sm hover:bg-[var(--accent)]"><span>{item.name} <small className="ml-2 text-[var(--muted-foreground)]">{item.members.length} member{item.members.length === 1 ? '' : 's'}</small></span>{activeId === item.workspace_id && <Check size={17} />}</button>) : <p className="text-sm text-[var(--muted-foreground)]">No team workspaces yet.</p>}</div></div>
-        {active && <div className="mt-6 border-t border-[var(--border)] pt-5"><h3 className="text-sm font-semibold">Members of {active.name}</h3><div className="mt-3 space-y-2">{active.members.map((member) => <div key={member.user_id} className="flex min-h-11 items-center justify-between gap-3 border-b border-[var(--border)] text-sm"><span className="min-w-0 truncate">{member.email} <small className="ml-2 capitalize text-[var(--muted-foreground)]">{member.role}</small></span>{((role === 'owner' && member.role !== 'owner') || (role === 'admin' && member.role === 'member')) && <button type="button" disabled={busy} onClick={() => removeMember(member)} className="focus-ring shrink-0 text-xs font-semibold text-[var(--destructive)] disabled:opacity-50">Remove</button>}</div>)}</div></div>}
+        {active && <div className="mt-6 border-t border-[var(--border)] pt-5"><h3 className="text-sm font-semibold">Members of {active.name}</h3><div className="mt-3 space-y-2">{active.members.map((member) => <div key={member.user_id} className="flex min-h-11 items-center justify-between gap-3 border-b border-[var(--border)] text-sm"><span className="min-w-0 truncate">{member.email} <small className="ml-2 capitalize text-[var(--muted-foreground)]">{member.role}</small></span>{((role === 'owner' && member.role !== 'owner') || (role === 'admin' && member.role === 'member')) && <span className="flex shrink-0 gap-3"><button type="button" onClick={() => setAccessMemberId(member.user_id)} className="focus-ring text-xs font-semibold">Access</button><button type="button" disabled={busy} onClick={() => removeMember(member)} className="focus-ring text-xs font-semibold text-[var(--destructive)] disabled:opacity-50">Remove</button></span>}</div>)}</div></div>}
+        {active && accessMember && <MemberAccessEditor key={`${active.workspace_id}:${accessMember.user_id}`} workspaceId={active.workspace_id} member={accessMember} onSaved={(access) => setWorkspaces((current) => current.map((item) => item.workspace_id === active.workspace_id ? { ...item, members: item.members.map((entry) => entry.user_id === accessMember.user_id ? { ...entry, access } : entry) } : item))} />}
         <form onSubmit={createWorkspace} className="mt-6 border-t border-[var(--border)] pt-5"><label htmlFor="workspace-name" className="text-sm font-semibold">Create a team workspace</label><div className="mt-3 flex gap-2"><input id="workspace-name" value={newName} onChange={(event) => setNewName(event.target.value)} minLength={2} maxLength={80} placeholder="e.g. Revenue team" className="focus-ring min-h-11 min-w-0 flex-1 border border-[var(--border)] bg-[var(--background)] px-3 text-sm" /><button type="submit" disabled={busy} className="focus-ring flex min-h-11 items-center gap-2 bg-[var(--primary)] px-4 text-sm font-semibold text-[var(--primary-foreground)] disabled:opacity-50"><Plus size={16} /> Create</button></div></form>
-        {active && (role === 'owner' || role === 'admin') && <form onSubmit={invite} className="mt-6 border-t border-[var(--border)] pt-5"><label htmlFor="invite-email" className="text-sm font-semibold">Invite to {active.name}</label><p className="mt-2 text-xs leading-5 text-[var(--muted-foreground)]">The invitation is tied to the email below and expires in seven days. Qurate sends it by email when SMTP is configured.</p><div className="mt-3 flex flex-col gap-2 sm:flex-row"><input id="invite-email" type="email" value={inviteEmail} onChange={(event) => setInviteEmail(event.target.value)} placeholder="colleague@example.com" required className="focus-ring min-h-11 min-w-0 flex-1 border border-[var(--border)] bg-[var(--background)] px-3 text-sm" /><select aria-label="Invitation role" value={inviteRole} onChange={(event) => setInviteRole(event.target.value as 'admin' | 'member')} className="focus-ring min-h-11 border border-[var(--border)] bg-[var(--background)] px-3 text-sm"><option value="member">Member</option><option value="admin">Admin</option></select></div><button type="submit" disabled={busy} className="focus-ring mt-3 min-h-11 bg-[var(--primary)] px-4 text-sm font-semibold text-[var(--primary-foreground)] disabled:opacity-50">Create invitation</button>{inviteLink && <div className="mt-4 border border-[var(--border)] bg-[var(--background)] p-3"><p className="mb-2 text-xs font-medium">{emailSent ? 'Invitation email sent. You can also copy the link.' : 'Email delivery is not configured. Send this link to the invited address.'}</p><p className="break-all text-xs">{inviteLink}</p><button type="button" onClick={() => navigator.clipboard.writeText(inviteLink).catch(() => setError('Copy failed. Select the link above.'))} className="focus-ring mt-2 inline-flex items-center gap-2 text-xs font-semibold"><Copy size={15} /> Copy link</button></div>}</form>}
+        {active && (role === 'owner' || role === 'admin') && <form onSubmit={invite} className="mt-6 border-t border-[var(--border)] pt-5"><label htmlFor="invite-email" className="text-sm font-semibold">Invite to {active.name}</label><p className="mt-2 text-xs leading-5 text-[var(--muted-foreground)]">The invitation is tied to the email below and expires in seven days. Qurate sends it by email when SMTP is configured.</p><div className="mt-3 flex flex-col gap-2 sm:flex-row"><input id="invite-email" type="email" value={inviteEmail} onChange={(event) => setInviteEmail(event.target.value)} placeholder="colleague@example.com" required className="focus-ring min-h-11 min-w-0 flex-1 border border-[var(--border)] bg-[var(--background)] px-3 text-sm" /><select aria-label="Invitation role" value={inviteRole} onChange={(event) => setInviteRole(event.target.value as 'admin' | 'member')} className="focus-ring min-h-11 border border-[var(--border)] bg-[var(--background)] px-3 text-sm"><option value="member">Member</option>{role === 'owner' && <option value="admin">Admin</option>}</select></div><button type="submit" disabled={busy} className="focus-ring mt-3 min-h-11 bg-[var(--primary)] px-4 text-sm font-semibold text-[var(--primary-foreground)] disabled:opacity-50">Create invitation</button>{inviteLink && <div className="mt-4 border border-[var(--border)] bg-[var(--background)] p-3"><p className="mb-2 text-xs font-medium">{emailSent ? 'Invitation email sent. You can also copy the link.' : 'Email delivery is not configured. Send this link to the invited address.'}</p><p className="break-all text-xs">{inviteLink}</p><button type="button" onClick={() => navigator.clipboard.writeText(inviteLink).catch(() => setError('Copy failed. Select the link above.'))} className="focus-ring mt-2 inline-flex items-center gap-2 text-xs font-semibold"><Copy size={15} /> Copy link</button></div>}</form>}
         {error && <p role="alert" className="mt-4 text-sm text-[var(--destructive)]">{error}</p>}
       </div>
     </div>}

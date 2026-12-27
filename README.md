@@ -30,9 +30,13 @@
 
 Qurate is a full-stack AI platform that bridges the gap between natural language and SQL. Built for analysts, developers, and non-technical users alike, it provides:
 
-**Current state (December 2026):** Personal accounts and isolated team databases are implemented. Owners and admins can issue email-addressed invitations with admin/member roles. Owners can remove admins or members; admins can remove members. Team access is free during beta. Automatic invitation delivery needs SMTP configuration; otherwise the app supplies a copyable link. Billing, SSO, and published paid plans are not implemented. The active decisions are recorded in [PRODUCT.md](PRODUCT.md) and [DESIGN.md](DESIGN.md).
+**Current state (December 2026):** Personal accounts and isolated team databases are implemented. Owners assign admins and members access to selected tables and columns; admins can assign members only a subset of their own access. Each non-owner works through a separate PostgreSQL login and generated updatable views, with no direct access to the original tables. Team access is free during beta. Automatic invitation delivery needs SMTP configuration; otherwise the app supplies a copyable link. Qurate includes a Free and Pro billing flow for individuals. Checkout is disabled during beta. See [pricing, Dodo setup and launch checks](docs/billing.md). SSO is still pending. The active decisions are recorded in [PRODUCT.md](PRODUCT.md) and [DESIGN.md](DESIGN.md).
 
 For automatic team invitations, configure `PUBLIC_APP_URL`, `SMTP_HOST`, `SMTP_PORT`, `SMTP_FROM`, and optionally `SMTP_USERNAME` and `SMTP_PASSWORD` in the backend environment. Without SMTP, the workspace manager produces a link bound to the invitee's email address. The invitee signs in or signs up with that address and accepts the link within seven days.
+
+For destructive SQL approval, configure `RESEND_API_KEY` and `RESEND_FROM_EMAIL` with a verified sender. The default `resend.dev` sender supports [testing only](https://resend.com/docs/knowledge-base/403-error-resend-dev-domain). For other recipients, verify a domain and use a sender address on it. Dropping a table or view, truncating a table, or deleting every row requires a six-digit code emailed to the workspace owner (or to the account owner in a personal workspace). Codes expire after five minutes and allow five attempts. If Resend is unconfigured or unavailable, those actions fail closed. Filtered deletes and other writes still require review and confirmation.
+
+Ask “create a dashboard of sales by quarter” to save a chart or table from a validated read query. The Dashboards view reruns the saved query under the current user's workspace permissions; returned rows are not copied into the saved dashboard record. A dashboard currently contains one result. Charts can also be requested without saving a dashboard.
 
 - **Conversational Database Queries** — Ask questions like "Show me top 10 customers by revenue" and get structured results
 - **Multi-Modal Responses** — Every answer is rendered as the best-fit format: text, interactive tables, or auto-generated charts
@@ -59,7 +63,7 @@ For automatic team invitations, configure `PUBLIC_APP_URL`, `SMTP_HOST`, `SMTP_P
 <td width="50%">
 
 ### Interface
-- **Layered 3D landing scene** showing schema, query, and result
+- **Split-screen landing page** with an illustrated cloud scene and an interactive SQL workflow
 - **Dark/Light mode** with persistent theme toggle
 - **Working chart/table preview** with labeled example data
 - **Focused dashboard** and simplified account forms
@@ -122,7 +126,7 @@ For automatic team invitations, configure `PUBLIC_APP_URL`, `SMTP_HOST`, `SMTP_P
 ### Request and data flow
 
 1. The React client sends requests to FastAPI. Protected routes validate the access token; Redis stores refresh-token state, user-session cache entries, one-use write confirmations, and cached schema context.
-2. For a chat request, the backend opens only that account's PostgreSQL database, retrieves its public schema, and selects relevant schema and conversation context. OpenRouter receives that context and the user's prompt to plan a response.
+2. For a chat request, the backend opens the selected personal/team database. An owner sees the public schema; an admin or member connects with a separate PostgreSQL login that sees only assigned views and columns. OpenRouter receives only that visible schema, relevant conversation context, and the user's prompt.
 3. SQL token scanning and SQL AST validation run before execution. Reads run in a read-only transaction with a row limit and timeout. Results are returned to the frontend and persisted in the user's MongoDB chat history; they are not sent to the SQL-planning call.
 4. A supported write is shown for confirmation. The one-use confirmation is checked again, the backend snapshots the user's database, then commits the write, audit record, and version record in one PostgreSQL transaction. Excel/CSV imports use the same snapshot-and-version path.
 5. The frontend renders text, tables, or charts. A summary is a separate user action; only then is the selected result sent to OpenRouter, subject to request size limits.
@@ -210,7 +214,7 @@ Navigate to **http://localhost:5173** — sign up, and you'll be redirected to t
 Qurate/
 ├── frontend/                    # React SPA
 │   ├── public/
-│   │   └── favicon.svg          # Brand logo (purple lightning bolt)
+│   │   └── favicon.svg          # Qurate grid mark
 │   ├── src/
 │   │   ├── components/
 │   │   │   ├── dashboard/       # Chat, Sidebar, Voice, Excel Upload
@@ -225,7 +229,7 @@ Qurate/
 │   │   │   ├── Landing.tsx      # Hero + scroll + features + stats + CTA
 │   │   │   ├── Login.tsx        # Glassmorphic login form
 │   │   │   ├── SignUp.tsx       # Full registration form
-│   │   │   ├── Pricing.tsx      # Current access and planned team features
+│   │   │   ├── Pricing.tsx      # Regional pricing and account billing
 │   │   │   └── Dashboard.tsx    # AI chat interface
 │   │   ├── store/
 │   │   │   ├── store.ts         # Redux store config
@@ -270,6 +274,10 @@ Qurate/
 | `POST` | `/sign-up` | Register a new user (creates sandbox DB) |
 | `POST` | `/login` | Authenticate and receive JWT tokens |
 | `POST` | `/refresh` | Exchange refresh token for new access token |
+| `GET` | `/billing/catalog` | Billing mode, countries and per-user limits |
+| `GET` | `/billing/quote?country=IN` | Proposed beta price or provider quote in minor units |
+
+`POST /billing/webhook` is reserved for signed Dodo events. The API verifies the original payload before looking up the current subscription and successful charge.
 
 ### Authenticated Routes
 
@@ -277,10 +285,16 @@ Qurate/
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
+| `GET` | `/billing/me` | Account plan, usage, renewal and available actions |
+| `POST` | `/billing/checkout` | Request hosted Pro checkout for a billing country |
+| `POST` | `/billing/portal` | Open the current user's subscription portal |
+| `POST` | `/billing/sync` | Recheck this account directly with Dodo |
 | `POST` | `/prompt2query` | Send natural language → get text/table/graph |
 | `GET` | `/chat-history` | Retrieve conversation history |
 | `DELETE` | `/chat-history` | Clear conversation history |
 | `POST` | `/upload-excel` | Upload `.xlsx`/`.csv` to create a DB table |
+| `GET` | `/workspaces/{id}/access-options` | List tables and columns the owner/admin may grant |
+| `PUT` | `/workspaces/{id}/members/{user_id}/access` | Replace a lower-level member's table/column assignments |
 
 ### Response Shapes
 
@@ -362,9 +376,15 @@ The language picker is accessible via the **🌐** button next to the microphone
 1. **JWT Authentication** — Short-lived access tokens (60 min) + long-lived refresh tokens (7 days)
 2. **Redis Token Store** — Refresh tokens are stored in Redis hashes (`refresh:{email}`) with 7-day TTL; tokens can be individually invalidated without affecting other sessions
 3. **User Session Cache** — Authenticated user details are cached in Redis (`user:{email}`) for 30 minutes, reducing MongoDB reads on every request
-4. **Per-user Databases** — Each account connects through a dedicated non-superuser PostgreSQL role scoped to its own database; the admin credential handles provisioning and validated table-creation/import operations, not normal queries
-5. **Query Gate** — Reads are parsed, limited to known public tables, capped, and run read-only with a timeout
-6. **Deterministic Write Gate** — Supported table creation, inserts, filtered updates, row deletes, table drops, and column drops require a short-lived, one-use confirmation. SQL is checked before execution with token-level boundary scans and SQL AST validation. Unsupported commands remain rejected; each account is confined to its own database.
+4. **Database Roles** — Personal accounts and team owners use dedicated non-superuser PostgreSQL roles. Every non-owner team member has a separate login and a view schema containing only assigned columns. The admin credential provisions roles and views and records confirmed writes; it does not expose base tables to member queries.
+5. **Query Gate** — Reads are parsed, limited to the caller's visible tables or views, capped, and run read-only with a timeout
+6. **Deterministic Write Gate** — Table and view creation, inserts, filtered updates, row deletion, single-table truncation, table/view removal, and single-column additions/removals require a short-lived, one-use confirmation. SQL is checked before execution with token-level boundary scans and SQL AST validation. Server administration, external access, and unsupported statements remain rejected; each account is confined to its selected database.
+
+For inserts and updates, Qurate sends the complete schema of a matched table to the planner. If the model names a nonexistent column, the backend checks the complete target schema and makes one targeted correction attempt. `CURRENT_DATE` and `CURRENT_TIMESTAMP` are permitted as database-side values. The dashboard shows actual SSE stages, including selected schema, OpenRouter planning, validation, and read execution or confirmation preparation.
+
+Small one-table workspaces and short conversations skip vector embedding calls; larger schemas and histories still use retrieval. This avoids extra model-provider round trips for common first-use requests.
+
+Workspace roles govern invitations and member removal. Owners can grant any public base-table columns to admins or members; admins can grant members only columns they can already access. Unassigned members see no team tables. Generated one-table views are auto-updatable, so allowed rows can be inserted, updated, or deleted when the underlying table constraints permit. Base tables, imports, schema changes, audit logs, and saved routines remain owner-only. There is no row-level filtering yet. PostgreSQL server commands and external-access functions remain outside the workspace SQL boundary.
 7. **Versioned Database Changes** — Before each confirmed write or Excel/CSV import, the backend creates an encrypted full-database snapshot. The mutation, operation audit entry, and version-ledger entry commit together in PostgreSQL. If snapshot creation fails, the write does not run. `GET /database-audit` returns the latest 100 row changes, operations, and version metadata.
 8. **PostgreSQL Recovery** — Docker Compose enables WAL archiving to a dedicated volume and runs a daily compressed base backup, retaining seven days of base backups and eight days of WAL files. These cluster backups are separate from per-user change snapshots.
 9. **Context Retrieval** — Schema metadata and recent conversation turns are embedded and searched per database/user; only the top 20 schema matches and top five relevant conversation turns are included in SQL planning
@@ -412,9 +432,13 @@ Auto-generated bar charts using Recharts with brand gradient fills. The AI autom
 
 Current landing page (December 2026, browser capture):
 
-![Qurate landing page with layered 3D schema, query, and result planes](docs/screenshots/landing-2026.png)
+![Qurate landing page with an illustrated cloud computer and interactive workflow](docs/screenshots/landing-2026.png)
 
-The dashboard captures below use synthetic sales data from the earlier interface. The table, graph, and text result types remain in the current dashboard; the surrounding UI has since changed.
+[Proposed regional prices](docs/billing.md) during the free beta, with India selected.
+
+![Qurate Free and Pro plans for India](docs/screenshots/pricing.png)
+
+The dashboard screenshots show the current interface with synthetic sales data supplied through a mock chat history.
 
 <table>
   <tr>
@@ -438,8 +462,10 @@ The dashboard captures below use synthetic sales data from the earlier interface
 Run the frontend checks from `frontend/`:
 
 ```bash
-npm run build
-npm run lint
+pnpm run build
+pnpm run lint
+pnpm exec playwright install chromium
+pnpm run test:billing
 ```
 
 Run all backend tests against disposable Postgres, Redis, MongoDB, and snapshot-worker services. Build the backend image first; the integration test uses synthetic records and makes OpenRouter calls only when the credentials in `backend-py/.env` are configured.
@@ -450,7 +476,7 @@ docker compose -p qurate-tests -f backend-py/tests/docker-compose.yml --profile 
 docker compose -p qurate-tests -f backend-py/tests/docker-compose.yml down -v --remove-orphans
 ```
 
-The suite covers SQL safety, retrieval fallbacks, malformed or hallucinated plans, misunderstanding detection, evaluation reporting over 1,000 synthetic records, and the end-to-end auth/query/write/snapshot/import/audit/procedure/summary flow. There is no browser-driven frontend suite or labeled 1,000-request live model benchmark in the repository. The test stack uses a dedicated project name and must not point at production databases.
+The suite covers SQL safety, retrieval fallbacks, malformed or hallucinated plans, misunderstanding detection, evaluation reporting over 1,000 synthetic records, and the end-to-end auth/query/write/snapshot/import/audit/procedure/summary flow. Billing tests exercise actual MongoDB and Redis, locally signed events and simulated Dodo responses. Playwright covers mobile and desktop pricing, authentication, checkout, delayed payment confirmation and portal navigation. The 1,000 records test reporting only. The [release checklist](docs/billing.md#release-gate) covers the separate hosted payment tests. The test stack uses a dedicated project name and must not point at production databases.
 
 ### Frontend Scripts
 

@@ -32,6 +32,20 @@ services:
         sync: false
       - key: OPENROUTER_MODEL
         sync: false
+      - key: RESEND_API_KEY
+        sync: false
+      - key: RESEND_FROM_EMAIL
+        sync: false
+      - key: PUBLIC_APP_URL
+        sync: false
+      - key: DODO_ENVIRONMENT
+        value: disabled
+      - key: DODO_PAYMENTS_API_KEY
+        sync: false
+      - key: DODO_WEBHOOK_KEY
+        sync: false
+      - key: DODO_PRO_PRODUCT_ID
+        sync: false
       - key: OPENROUTER_EMBEDDING_MODEL
         value: openai/text-embedding-3-small
       - key: POSTGRES_HOST

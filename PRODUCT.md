@@ -26,7 +26,8 @@ The product has a React/Vite frontend and a FastAPI backend. MongoDB stores acco
 - The dashboard must stay task-focused while the public landing page can use immersive 3D presentation.
 - Team workspaces have isolated databases. Owners and admins can invite colleagues by email address as admins or members; the recipient must accept while signed in with that address. Automatic email delivery requires SMTP configuration; otherwise the UI supplies a copyable link.
 - Owners can remove admins or members; admins can remove members. Removed members immediately lose access to team data.
-- Team access is free during beta. Billing, SSO, and self-service account deletion remain unimplemented.
+- Owners assign table and column access to admins and members. Admins can assign members only a subset of their own access. Non-owners use generated PostgreSQL views and separate database logins; they cannot query the original tables. Row-level filtering is not implemented.
+- The unmetered beta includes team workspaces. Free and Pro use one allowance per person across all workspaces, with no fee for adding colleagues. [Dodo billing](docs/billing.md) remains disabled until verified in test mode. SSO and self-service account deletion remain future work.
 
 ## Brand Commitments
 
@@ -34,7 +35,7 @@ Keep the Qurate name and the practical promise of querying data without writing 
 
 ## Evidence on Hand
 
-The repository contains a working query UI, backend services, and screenshots of table and graph results under `docs/screenshots/`. It does not contain verified customers, testimonials, usage statistics, or a published price.
+The repository contains a working query UI, backend services, and screenshots of table and graph results under `docs/screenshots/`. It does not contain verified customers, testimonials, usage statistics, or a verified paid launch. Regional pricing is proposed.
 
 ## Product Principles
 

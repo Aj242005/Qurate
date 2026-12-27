@@ -3,6 +3,7 @@
 import os
 import secrets
 import uuid
+import re
 
 import pytest
 from dotenv import dotenv_values
@@ -11,12 +12,18 @@ from psycopg import sql as pgsql
 
 
 @pytest.mark.skipif(os.getenv("QURATE_INTEGRATION") != "1", reason="explicit sandbox integration run only")
-def test_full_sandbox_flow():
+def test_full_sandbox_flow(monkeypatch):
     config = dotenv_values(".env")
     if not config.get("OPENROUTER_API_KEY") or not config.get("OPENROUTER_MODEL"):
         pytest.skip("OpenRouter credentials are not configured")
 
     os.environ.update({
+        "DODO_ENVIRONMENT": "test_mode",
+        "DODO_PAYMENTS_API_KEY": "test-only",
+        "DODO_WEBHOOK_KEY": "test-only",
+        "DODO_PRO_PRODUCT_ID": "pdt_test_only",
+        "ENVIRONMENT": "testing",
+        "PUBLIC_APP_URL": "http://localhost:5173",
         "MONGO_URI": os.getenv("QURATE_TEST_MONGO_URI", "mongodb://127.0.0.1:57017"),
         "POSTGRES_HOST": os.getenv("QURATE_TEST_POSTGRES_HOST", "127.0.0.1"),
         "POSTGRES_PORT": os.getenv("QURATE_TEST_POSTGRES_PORT", "55432"),
@@ -43,6 +50,10 @@ def test_full_sandbox_flow():
     user_id = None
     second_email = f"teammate-{uuid.uuid4().hex[:12]}@example.com"
     second_user_id = None
+    third_email = f"admin-{uuid.uuid4().hex[:12]}@example.com"
+    third_user_id = None
+    third_dbname = main._safe_db_name(third_email)
+    third_role_name, _ = main._database_role(third_dbname)
     team_dbname = None
     team_role_name = None
     workspace_id = None
@@ -107,6 +118,25 @@ def test_full_sandbox_flow():
         )
         assert accepted.status_code == 200, accepted.text
         assert client.get("/chat-history", headers=teammate_team_headers).status_code == 200
+        # The same user has one budget across personal/team workspaces and all AI entry points.
+        before = client.get("/billing/me", headers=teammate_team_headers).json()
+        assert before["plan"] == "free" and before["used"] == 0
+        with monkeypatch.context() as mock:
+            from src.billing import LIMITS
+            mock.setitem(LIMITS, "free", 1)
+            reserved = main.billing.reserve(second_user_id)
+            try:
+                assert client.get("/billing/me", headers=teammate_headers).json()["used"] == 1
+                prompt = {"prompt": "Show my tables"}
+                assert client.post("/prompt2query", json=prompt, headers=teammate_headers).status_code == 429
+                blocked = client.post("/prompt2query/stream", json=prompt, headers=teammate_team_headers)
+                assert "event: error" in blocked.text and "Monthly AI request limit" in blocked.text
+                assert "event: result" not in blocked.text
+                summary_request = {"type": "table", "starter": "Example", "data": {"columns": ["a"], "rows": [[1]]}}
+                assert client.post("/summarize-result", json=summary_request, headers=teammate_headers).status_code == 429
+                assert client.get("/billing/me", headers=headers).json()["used"] == 0
+            finally:
+                main.billing.release(reserved)
         member_invite = client.post(
             f"/workspaces/{workspace_id}/invitations", headers=teammate_headers,
             json={"email": "third@example.com", "role": "member"},
@@ -122,7 +152,7 @@ def test_full_sandbox_flow():
             assert team_db.cursor.fetchone()[0] == 0
         finally:
             team_db.close()
-        team_sql = "CREATE TABLE shared_notes (id INTEGER PRIMARY KEY, note TEXT)"
+        team_sql = "CREATE TABLE shared_notes (id BIGSERIAL PRIMARY KEY, note TEXT, private_note TEXT)"
         _, team_action, team_table, team_detail = main.llm_agent._validate_sql(team_sql, {})
         team_token = secrets.token_urlsafe(32)
         assert main.redis_client.storePendingOperation(team_token, {
@@ -134,8 +164,161 @@ def test_full_sandbox_flow():
         )
         assert team_confirmed.status_code == 200 and team_confirmed.json()["status"] == 200, team_confirmed.text
         teammate_audit = client.get("/database-audit", headers=teammate_team_headers)
-        assert teammate_audit.status_code == 200, teammate_audit.text
-        assert any("shared_notes" in row["target_name"] for row in teammate_audit.json()["data"]["operations"]), teammate_audit.json()["data"]["operations"]
+        assert teammate_audit.status_code == 403, teammate_audit.text
+        assert client.get(f"/workspaces/{workspace_id}/access-options", headers=teammate_headers).status_code == 403
+        assigned = client.put(
+            f"/workspaces/{workspace_id}/members/{second_user_id}/access", headers=headers,
+            json={"tables": {"shared_notes": ["note"]}},
+        )
+        assert assigned.status_code == 200 and assigned.json()["status"] == 200, assigned.text
+        member_db = main.member_access.open_member_database(
+            team_dbname, second_user_id, main.postgres_role_secret,
+            main.postgres_host, main.postgres_port,
+        )
+        try:
+            member_db.cursor.execute("SELECT note FROM shared_notes")
+            assert member_db.cursor.fetchall() == []
+            with pytest.raises(Exception):
+                member_db.cursor.execute("SELECT private_note FROM shared_notes")
+            with pytest.raises(Exception):
+                member_db.cursor.execute("SELECT note FROM public.shared_notes")
+        finally:
+            member_db.close()
+        member_query = client.post(
+            "/prompt2query", headers=teammate_team_headers,
+            json={"prompt": "List every note in shared_notes as a table."},
+        )
+        assert member_query.status_code == 200 and member_query.json()["data"]["type"] == "table", member_query.text
+        assert member_query.json()["data"]["response"]["columns"] == ["note"], member_query.text
+        assert client.get("/billing/me", headers=teammate_headers).json()["used"] == 1
+        scoped_schema = main.member_access.member_identity(
+            team_dbname, second_user_id, main.postgres_role_secret,
+        )[1]
+        scoped_sql, scoped_action, scoped_table, scoped_detail = main.llm_agent._validate_sql(
+            "INSERT INTO shared_notes (note) VALUES ('member update')",
+            {"shared_notes": {"note"}}, scoped_schema,
+        )
+        scoped_token = secrets.token_urlsafe(32)
+        assert main.redis_client.storePendingOperation(scoped_token, {
+            "user_id": second_user_id, "database": team_dbname, "sql": scoped_sql,
+            "action": scoped_action, "table": scoped_table, "column": scoped_detail,
+        })
+        scoped_confirm = client.post(
+            "/confirm-operation", headers=teammate_team_headers, json={"token": scoped_token},
+        )
+        assert scoped_confirm.status_code == 200 and scoped_confirm.json()["status"] == 200, scoped_confirm.text
+        team_db = main._open_user_database(team_dbname)
+        try:
+            team_db.cursor.execute("SELECT note, private_note FROM shared_notes")
+            assert team_db.cursor.fetchone() == ("member update", None)
+        finally:
+            team_db.close()
+        for statement, expected_action in (
+            ("UPDATE shared_notes SET note = 'revised' WHERE note = 'member update'", "update_rows"),
+            ("DELETE FROM shared_notes WHERE note = 'revised'", "delete_rows"),
+        ):
+            checked_sql, checked_action, checked_table, checked_detail = main.llm_agent._validate_sql(
+                statement, {"shared_notes": {"note"}}, scoped_schema,
+            )
+            assert checked_action == expected_action
+            token = secrets.token_urlsafe(32)
+            assert main.redis_client.storePendingOperation(token, {
+                "user_id": second_user_id, "database": team_dbname, "sql": checked_sql,
+                "action": checked_action, "table": checked_table, "column": checked_detail,
+            })
+            changed = client.post("/confirm-operation", headers=teammate_team_headers, json={"token": token})
+            assert changed.status_code == 200 and changed.json()["status"] == 200, changed.text
+        team_db = main._open_user_database(team_dbname)
+        try:
+            team_db.cursor.execute("SELECT count(*) FROM shared_notes")
+            assert team_db.cursor.fetchone()[0] == 0
+        finally:
+            team_db.close()
+        drop_sql, drop_action, drop_table, drop_detail = main.llm_agent._validate_sql(
+            "DROP TABLE shared_notes", {"shared_notes": {"note"}}, scoped_schema,
+        )
+        drop_token = secrets.token_urlsafe(32)
+        assert main.redis_client.storePendingOperation(drop_token, {
+            "user_id": second_user_id, "database": team_dbname, "sql": drop_sql,
+            "action": drop_action, "table": drop_table, "column": drop_detail,
+        })
+        blocked_drop = client.post(
+            "/confirm-operation", headers=teammate_team_headers, json={"token": drop_token},
+        )
+        assert blocked_drop.status_code == 200 and blocked_drop.json()["status"] == 403, blocked_drop.text
+        revoked = client.put(
+            f"/workspaces/{workspace_id}/members/{second_user_id}/access", headers=headers,
+            json={"tables": {}},
+        )
+        assert revoked.status_code == 200 and revoked.json()["status"] == 200, revoked.text
+        cleared_history = client.get("/chat-history", headers=teammate_team_headers)
+        assert cleared_history.status_code == 200 and not cleared_history.json().get("anotherValid"), cleared_history.text
+        member_db = main.member_access.open_member_database(
+            team_dbname, second_user_id, main.postgres_role_secret,
+            main.postgres_host, main.postgres_port,
+        )
+        try:
+            with pytest.raises(Exception):
+                member_db.cursor.execute("SELECT note FROM shared_notes")
+        finally:
+            member_db.close()
+        admin_signup = client.post("/sign-up", json={
+            "name": "Team Admin", "email": third_email,
+            "password": "Temporary-Admin-Password-42!",
+        })
+        assert admin_signup.status_code == 200 and admin_signup.json()["status"] == 201, admin_signup.text
+        admin_login = client.post("/login", json={
+            "email": third_email, "password": "Temporary-Admin-Password-42!",
+        })
+        assert admin_login.status_code == 200, admin_login.text
+        third_headers = {"accesstoken": admin_login.headers["accesstoken"]}
+        third_user_id = str(main.access_token.verifyToken(third_headers["accesstoken"]).anotherValid["user_id"])
+        admin_invite = client.post(
+            f"/workspaces/{workspace_id}/invitations", headers=headers,
+            json={"email": third_email, "role": "admin"},
+        )
+        assert admin_invite.status_code == 200 and admin_invite.json()["status"] == 201, admin_invite.text
+        assert client.post(
+            "/invitations/accept", headers=third_headers,
+            json={"token": admin_invite.json()["data"]["token"]},
+        ).status_code == 200
+        admin_grant = client.put(
+            f"/workspaces/{workspace_id}/members/{third_user_id}/access", headers=headers,
+            json={"tables": {"shared_notes": ["note"]}},
+        )
+        assert admin_grant.status_code == 200 and admin_grant.json()["status"] == 200, admin_grant.text
+        options = client.get(f"/workspaces/{workspace_id}/access-options", headers=third_headers)
+        assert options.status_code == 200 and options.json()["data"] == {"shared_notes": ["note"]}, options.text
+        owner_private_grant = client.put(
+            f"/workspaces/{workspace_id}/members/{second_user_id}/access", headers=headers,
+            json={"tables": {"shared_notes": ["private_note"]}},
+        )
+        assert owner_private_grant.status_code == 200 and owner_private_grant.json()["status"] == 200, owner_private_grant.text
+        admin_workspace = next(
+            item for item in client.get("/workspaces", headers=third_headers).json()["data"]
+            if item["workspace_id"] == workspace_id
+        )
+        admin_visible_member = next(item for item in admin_workspace["members"] if item["user_id"] == second_user_id)
+        assert admin_visible_member["access"] == {}, admin_visible_member
+        cannot_grant_hidden = client.put(
+            f"/workspaces/{workspace_id}/members/{second_user_id}/access", headers=third_headers,
+            json={"tables": {"shared_notes": ["private_note"]}},
+        )
+        assert cannot_grant_hidden.status_code == 403, cannot_grant_hidden.text
+        admin_grants_member = client.put(
+            f"/workspaces/{workspace_id}/members/{second_user_id}/access", headers=third_headers,
+            json={"tables": {"shared_notes": ["note"]}},
+        )
+        assert admin_grants_member.status_code == 200 and admin_grants_member.json()["status"] == 200, admin_grants_member.text
+        assert admin_grants_member.json()["data"]["access"] == {"shared_notes": ["note"]}
+        owner_members = client.get(f"/workspaces/{workspace_id}/members", headers=headers).json()["data"]
+        owner_visible_member = next(item for item in owner_members if item["user_id"] == second_user_id)
+        assert owner_visible_member["access"] == {"shared_notes": ["note", "private_note"]}
+        cannot_invite_admin = client.post(
+            f"/workspaces/{workspace_id}/invitations", headers=third_headers,
+            json={"email": "another@example.com", "role": "admin"},
+        )
+        assert cannot_invite_admin.status_code == 403
         cannot_remove_owner = client.delete(
             f"/workspaces/{workspace_id}/members/{user_id}", headers=teammate_headers
         )
@@ -218,6 +401,48 @@ def test_full_sandbox_flow():
         assert serial_created.status_code == 200 and serial_created.json()["status"] == 200, serial_created.text
         assert "Created table 'serial_test'" in serial_created.json()["data"]["response"]
 
+        for statement, expected_action, known_tables in (
+            (
+                "ALTER TABLE public.serial_test ADD COLUMN status TEXT DEFAULT 'pending'",
+                "add_column", {"serial_test": {"id", "title", "created_at", "due_date"}},
+            ),
+            (
+                "INSERT INTO public.serial_test (title, created_at, due_date) "
+                "VALUES ('demo', CURRENT_TIMESTAMP, CURRENT_DATE)",
+                "insert_rows", {"serial_test": {"id", "title", "created_at", "due_date", "status"}},
+            ),
+            (
+                "CREATE VIEW public.serial_titles AS SELECT id, title, status FROM public.serial_test",
+                "create_view", {"serial_test": {"id", "title", "status"}},
+            ),
+            (
+                "DROP VIEW public.serial_titles", "drop_view", {"serial_titles": {"id", "title", "status"}},
+            ),
+            (
+                "TRUNCATE TABLE public.serial_test", "truncate_table",
+                {"serial_test": {"id", "title", "status"}},
+            ),
+        ):
+            reviewed_sql, action, table, detail = main.llm_agent._validate_sql(statement, known_tables)
+            assert action == expected_action
+            token = secrets.token_urlsafe(32)
+            assert main.redis_client.storePendingOperation(token, {
+                "user_id": user_id, "database": dbname, "sql": reviewed_sql,
+                "action": action, "table": table, "column": detail,
+            })
+            applied = client.post("/confirm-operation", headers=headers, json={"token": token})
+            assert applied.status_code == 200 and applied.json()["status"] == 200, applied.text
+
+        natural_insert = client.post("/prompt2query", headers=headers, json={
+            "prompt": "Add a row to serial_test for my machine learning assignment. "
+            "Set the title to 'Machine learning assignment', the due date to "
+            "December 5, 2026, and created_at to the current database timestamp."
+        })
+        assert natural_insert.status_code == 200 and natural_insert.json()["data"]["type"] == "confirmation", natural_insert.text
+        natural_insert_token = natural_insert.json()["data"]["response"]["token"]
+        inserted = client.post("/confirm-operation", headers=headers, json={"token": natural_insert_token})
+        assert inserted.status_code == 200 and inserted.json()["status"] == 200, inserted.text
+
         natural_create = client.post("/prompt2query", headers=headers, json={
             "prompt": "Create a table called natural_test with id as an integer primary key and note as text."
         })
@@ -229,11 +454,58 @@ def test_full_sandbox_flow():
         )
         assert natural_confirm.status_code == 200 and natural_confirm.json()["status"] == 200, natural_confirm.text
 
+        with monkeypatch.context() as mock:
+            mock.setattr(main.llm_agent, "_generate_plan", lambda *_args, **_kwargs: {
+                "sql": "SELECT quarter, SUM(revenue) AS total_revenue FROM sales GROUP BY quarter",
+                "presentation": "graph", "response_starter": "Revenue by quarter.",
+            })
+            dashboard_prompt = client.post("/prompt2query", headers=headers, json={
+                "prompt": "Create a dashboard of revenue by quarter",
+            })
+        assert dashboard_prompt.json()["data"]["type"] == "graph", dashboard_prompt.text
+        dashboard_id = dashboard_prompt.json()["data"]["dashboard"]["dashboard_id"]
+        dashboards = client.get("/dashboards", headers=headers)
+        assert any(item["dashboard_id"] == dashboard_id for item in dashboards.json()["data"])
+        dashboard = client.get(f"/dashboards/{dashboard_id}", headers=headers)
+        assert dashboard.json()["status"] == 200 and dashboard.json()["data"]["type"] == "graph", dashboard.text
+
+        delete_token = secrets.token_urlsafe(32)
+        main.redis_client.storePendingOperation(delete_token, {
+            "user_id": user_id, "database": dbname, "sql": "DELETE FROM natural_test",
+            "action": "delete_all_rows", "table": "natural_test", "column": None,
+            "requires_code": True,
+        })
+        no_code = client.post("/confirm-operation", headers=headers, json={"token": delete_token})
+        assert no_code.json()["status"] == 428
+        sent = {}
+
+        class SentResponse:
+            def raise_for_status(self):
+                return None
+
+        def fake_send(_url, **kwargs):
+            sent.update(kwargs["json"])
+            return SentResponse()
+
+        with monkeypatch.context() as mock:
+            mock.setattr(main, "resend_api_key", "test-resend-key")
+            mock.setattr(main, "resend_from_email", "Qurate <approval@example.com>")
+            mock.setattr(main.requests, "post", fake_send)
+            request_code = client.post("/operation-code", headers=headers, json={"token": delete_token})
+        assert request_code.json()["status"] == 200, request_code.text
+        code = re.search(r"\b\d{6}\b", sent["text"]).group()
+        wrong = client.post("/confirm-operation", headers=headers, json={"token": delete_token, "code": "999999" if code != "999999" else "888888"})
+        assert wrong.json()["status"] == 403
+        deleted = client.post("/confirm-operation", headers=headers, json={"token": delete_token, "code": code})
+        assert deleted.json()["status"] == 200, deleted.text
+
         with client.stream("POST", "/prompt2query/stream", headers=headers, json={
             "prompt": "How much revenue was recorded in Q1? Answer as a table."
         }) as streamed:
             events = streamed.read().decode("utf-8")
         assert "event: progress" in events and "event: result" in events
+        assert '"stage": "schema_ready"' in events
+        assert '"stage": "plan"' in events
 
         audit = client.get("/database-audit", headers=headers)
         assert audit.status_code == 200, audit.text
@@ -294,6 +566,9 @@ def test_full_sandbox_flow():
             main.mongo_db.chat_collection.delete_one({"user_id": f"{second_user_id}:{workspace_id}"})
             main.mongo_db.conversation_vector_collection.delete_many({"user_id": second_user_id})
             main.mongo_db.conversation_vector_collection.delete_many({"user_id": f"{second_user_id}:{workspace_id}"})
+        if third_user_id:
+            main.mongo_db.collection.delete_one({"user_id": third_user_id})
+            main.mongo_db.chat_collection.delete_many({"user_id": third_user_id})
         if team_dbname:
             team_cleanup = main._open_admin_database("postgres")
             try:
@@ -302,6 +577,12 @@ def test_full_sandbox_flow():
                     team_cleanup.cursor.execute(pgsql.SQL("DROP ROLE IF EXISTS {}").format(pgsql.Identifier(team_role_name)))
             finally:
                 team_cleanup.close()
+        third_cleanup = main._open_admin_database("postgres")
+        try:
+            third_cleanup.cursor.execute(pgsql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(pgsql.Identifier(third_dbname)))
+            third_cleanup.cursor.execute(pgsql.SQL("DROP ROLE IF EXISTS {}").format(pgsql.Identifier(third_role_name)))
+        finally:
+            third_cleanup.close()
         main.mongo_db.collection.delete_one({"email": email})
         if user_id:
             for collection in (

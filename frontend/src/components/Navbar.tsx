@@ -17,7 +17,7 @@ export default function Navbar() {
   const navLinks = [
     { to: '/', label: 'Home' },
     { to: '/about', label: 'About' },
-    { to: '/pricing', label: 'Access' },
+    { to: '/pricing', label: 'Pricing' },
   ];
 
   const handleLogout = () => {
@@ -34,8 +34,8 @@ export default function Navbar() {
     >
       <div className="mx-auto grid h-[4.5rem] max-w-7xl grid-cols-[1fr_auto_1fr] items-center gap-4 px-6">
         <NavLink to="/" className="focus-ring flex w-fit items-center gap-2.5 rounded-xl">
-          <img src="/favicon.svg" alt="Qurate" className="h-7 w-7" />
-          <span className="text-xl font-semibold tracking-[-0.05em] text-[var(--foreground)]">Qurate</span>
+          <img src="/favicon.svg" alt="" className="h-7 w-7" />
+          <span className="text-xl font-semibold tracking-[-0.05em] text-[var(--foreground)]">qurate.</span>
         </NavLink>
 
         <div className="hidden items-center justify-center gap-1 md:flex">
@@ -71,10 +71,10 @@ export default function Navbar() {
           ) : (
             <>
               <GradientButton size="sm" variant="ghost" onClick={() => navigate('/login')}>
-                Login
+                Sign in
               </GradientButton>
               <GradientButton size="sm" onClick={() => navigate('/signup')}>
-                Get Started
+                Sign up
               </GradientButton>
             </>
           )}

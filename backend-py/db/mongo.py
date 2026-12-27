@@ -18,6 +18,8 @@ class MongoDB:
         self.approved_procedure_collection = self.database["approved_procedures"]
         self.workspace_collection = self.database["workspaces"]
         self.invitation_collection = self.database["workspace_invitations"]
+        self.dashboard_collection = self.database["dashboards"]
+        self.dashboard_collection.create_index([("user_id", 1), ("database", 1), ("created_at", -1)])
         self.workspace_collection.create_index("workspace_id", unique=True)
         self.invitation_collection.create_index("token_sha256", unique=True)
         self.invitation_collection.create_index("expires_at", expireAfterSeconds=0)
@@ -28,7 +30,7 @@ class MongoDB:
             "name": name,
             "database": dbname,
             "owner_user_id": user_id,
-            "members": [{"user_id": user_id, "email": email, "role": "owner"}],
+            "members": [{"user_id": user_id, "email": email, "role": "owner", "access": {}}],
             "created_at": datetime.datetime.now(datetime.timezone.utc),
         }
         self.workspace_collection.insert_one(workspace)
@@ -38,11 +40,47 @@ class MongoDB:
     def getWorkspace(self, workspace_id: str) -> dict | None:
         return self.workspace_collection.find_one({"workspace_id": workspace_id}, {"_id": 0})
 
+    def saveDashboard(self, user_id: str, database: str, title: str, sql: str, presentation: str) -> dict:
+        dashboard = {"dashboard_id": hashlib.sha256(f"{user_id}:{database}:{title}:{sql}".encode()).hexdigest()[:24],
+                     "user_id": user_id, "database": database, "title": title[:100],
+                     "sql": sql, "presentation": presentation,
+                     "created_at": datetime.datetime.now(datetime.timezone.utc)}
+        self.dashboard_collection.update_one({"dashboard_id": dashboard["dashboard_id"], "user_id": user_id, "database": database}, {"$set": dashboard}, upsert=True)
+        return {key: dashboard[key] for key in ("dashboard_id", "title", "presentation")}
+
+    def listDashboards(self, user_id: str, database: str) -> list[dict]:
+        return list(self.dashboard_collection.find({"user_id": user_id, "database": database},
+            {"_id": 0, "dashboard_id": 1, "title": 1, "presentation": 1}).sort("created_at", -1).limit(50))
+
+    def getDashboard(self, user_id: str, database: str, dashboard_id: str) -> dict | None:
+        return self.dashboard_collection.find_one({"dashboard_id": dashboard_id, "user_id": user_id, "database": database}, {"_id": 0})
+
     def listWorkspaces(self, user_id: str) -> list[dict]:
-        return list(self.workspace_collection.find(
+        workspaces = list(self.workspace_collection.find(
             {"members.user_id": user_id},
             {"_id": 0, "database": 0},
         ).sort("created_at", 1))
+        return [self.workspaceForUser(workspace, user_id) for workspace in workspaces]
+
+    @staticmethod
+    def workspaceForUser(workspace: dict, user_id: str) -> dict:
+        actor = next(member for member in workspace["members"] if member["user_id"] == user_id)
+        actor_access = actor.get("access") or {}
+        safe = dict(workspace)
+        safe.pop("database", None)
+        safe["members"] = []
+        for member in workspace["members"]:
+            visible = dict(member)
+            if actor["role"] == "admin":
+                visible["access"] = {
+                    table: [column for column in columns if column in actor_access.get(table, [])]
+                    for table, columns in (member.get("access") or {}).items()
+                    if table in actor_access and any(column in actor_access[table] for column in columns)
+                }
+            elif actor["role"] != "owner" and member["user_id"] != user_id:
+                visible["access"] = {}
+            safe["members"].append(visible)
+        return safe
 
     def createWorkspaceInvitation(self, invitation: dict) -> None:
         self.invitation_collection.insert_one(invitation)
@@ -53,7 +91,7 @@ class MongoDB:
     def addWorkspaceMember(self, workspace_id: str, user_id: str, email: str, role: str) -> bool:
         result = self.workspace_collection.update_one(
             {"workspace_id": workspace_id, "members.user_id": {"$ne": user_id}},
-            {"$push": {"members": {"user_id": user_id, "email": email, "role": role}}},
+            {"$push": {"members": {"user_id": user_id, "email": email, "role": role, "access": {}}}},
         )
         return result.modified_count == 1
 
@@ -63,6 +101,13 @@ class MongoDB:
             {"$pull": {"members": {"user_id": user_id}}},
         )
         return result.modified_count == 1
+
+    def setWorkspaceMemberAccess(self, workspace_id: str, user_id: str, access: dict[str, list[str]]) -> bool:
+        result = self.workspace_collection.update_one(
+            {"workspace_id": workspace_id, "members.user_id": user_id},
+            {"$set": {"members.$.access": access}},
+        )
+        return result.matched_count == 1
 
     def acceptWorkspaceInvitation(self, token_sha256: str) -> bool:
         result = self.invitation_collection.update_one(

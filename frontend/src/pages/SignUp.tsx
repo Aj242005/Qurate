@@ -6,8 +6,8 @@ import { Mail, Lock, User, Eye, EyeOff, Loader2 } from 'lucide-react';
 import { signUpUser, clearError, loginUser, setAuthError } from '@/store/authSlice';
 import type { RootState, AppDispatch } from '@/store/store';
 import GradientButton from '@/components/ui/GradientButton';
-import ThemeToggle from '@/components/ui/ThemeToggle';
 import AuthScene from '@/components/auth/AuthScene';
+import { afterLogin } from '@/lib/authNavigation';
 
 export default function SignUp() {
   const [form, setForm] = useState({
@@ -39,8 +39,7 @@ export default function SignUp() {
     if (signUpUser.fulfilled.match(result)) {
       const loginResult = await dispatch(loginUser({ email: form.email.trim(), password: form.password }));
       if (loginUser.fulfilled.match(loginResult)) {
-        const next = searchParams.get('next');
-        navigate(next?.startsWith('/join?token=') ? next : '/dashboard');
+        navigate(afterLogin(searchParams.get('next')));
       } else {
         dispatch(setAuthError('Your account was created, but sign in could not finish. Please sign in with your new account.'));
       }
@@ -51,26 +50,17 @@ export default function SignUp() {
     'focus-ring w-full rounded-xl border border-[var(--border)] bg-[var(--card)] py-3 text-base text-[var(--foreground)] placeholder:text-[var(--muted-foreground)] outline-none transition-colors focus:border-[var(--primary)]';
 
   return (
-    <div className="q-auth-shell">
-      <div className="q-auth-header fixed left-0 right-0 top-0 z-50 flex items-center justify-between px-6 py-4">
-        <NavLink to="/" className="focus-ring flex items-center gap-2 rounded-xl">
-          <img src="/favicon.svg" alt="Qurate" className="h-7 w-7" />
-          <span className="text-xl font-semibold tracking-[-.05em]">Qurate</span>
-        </NavLink>
-        <ThemeToggle />
-      </div>
-      <AuthScene />
-
+    <AuthScene>
       <motion.div
-        initial={{ opacity: 0, y: reduceMotion ? 0 : 24, scale: reduceMotion ? 1 : 0.98 }}
+        initial={reduceMotion ? false : { opacity: 1, y: 10 }}
         animate={{ opacity: 1, y: 0, scale: 1 }}
         transition={{ duration: reduceMotion ? 0.16 : 0.35, ease: 'easeOut' }}
         className="q-auth-form-card"
       >
-        <div className="mb-8 text-center">
-          <h1 className="text-3xl font-semibold tracking-[-0.05em]">Create your workspace</h1>
+        <div className="mb-8">
+          <h1>Create your <em>workspace</em></h1>
           <p className="mt-2 text-sm text-[var(--muted-foreground)]">
-            Create a table or import a spreadsheet, then ask your first question.
+            Start with a spreadsheet or create your first table.
           </p>
         </div>
 
@@ -168,6 +158,6 @@ export default function SignUp() {
           </NavLink>
         </p>
       </motion.div>
-    </div>
+    </AuthScene>
   );
 }

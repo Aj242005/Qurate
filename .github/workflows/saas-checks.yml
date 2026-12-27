@@ -1,0 +1,47 @@
+name: SaaS regression checks
+
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run lint
+      - run: pnpm run build
+      - run: pnpm exec playwright install --with-deps chromium
+      - run: pnpm run test:billing
+
+  api:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      COMPOSE_FILE: backend-py/tests/docker-compose.yml
+      COMPOSE_PROJECT_NAME: qurate-ci
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the API without any credentials
+        run: |
+          touch backend-py/.env
+          docker build -t qurate-backend:latest backend-py
+      - name: Check billing with isolated MongoDB and Redis and run offline regressions
+        run: |
+          docker compose run --rm test-runner "pip install -q pytest && python -m pytest /tests -q -p no:cacheprovider --ignore=/tests/test_sandbox_integration.py"
+      - name: Remove disposable test services
+        if: always()
+        run: docker compose down --volumes

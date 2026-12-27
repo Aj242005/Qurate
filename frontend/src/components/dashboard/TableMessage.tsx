@@ -24,7 +24,7 @@ export default function TableMessage({ data, starter }: TableMessageProps) {
     setSummarizing(true);
     try {
       const result = await apiSummarizeResult('table', starter || '', { columns: data.columns, rows: data.rows.slice(0, 100) });
-      setSummary(result.data.anotherValid?.summary || 'I could not summarize this table. Please try again.');
+      setSummary(result.data.anotherValid?.summary || result.data.detail || 'I could not summarize this table. Please try again.');
     } catch {
       setSummary('I could not summarize this table. Please try again.');
     } finally {
@@ -36,7 +36,7 @@ export default function TableMessage({ data, starter }: TableMessageProps) {
   if (!data || !Array.isArray(data.columns) || !Array.isArray(data.rows)) {
     return (
       <div className="flex justify-start">
-        <div className="max-w-[94%] rounded-2xl rounded-tl-md border border-[var(--border)] bg-[var(--card)] p-4">
+        <div className="w-full min-w-0 rounded-2xl rounded-tl-md border border-[var(--border)] bg-[var(--card)] p-4">
           <span className="text-sm text-[var(--muted-foreground)]">
             {data ? JSON.stringify(data) : 'No table data available'}
           </span>
@@ -77,10 +77,10 @@ export default function TableMessage({ data, starter }: TableMessageProps) {
       transition={{ duration: reduceMotion ? 0.15 : 0.35, ease: 'easeOut' }}
       className="flex justify-start"
     >
-      <div className="max-w-[94%] rounded-2xl rounded-tl-md border border-[var(--border)] bg-[var(--card)] p-4">
+      <div className="w-full min-w-0 rounded-2xl rounded-tl-md border border-[var(--border)] bg-[var(--card)] p-4">
         <div className="mb-2 flex items-center justify-between">
           <span className="text-xs font-semibold text-[var(--primary)]">Table result</span>
-          <span className="text-xs text-[var(--muted-foreground)]">{rows.length} rows</span>
+          <span className="text-xs text-[var(--muted-foreground)]">{rows.length} {rows.length === 1 ? 'row' : 'rows'}</span>
         </div>
         {starter && <p className="mb-3 text-sm text-[var(--muted-foreground)]">{starter}</p>}
         <button onClick={summarize} disabled={summarizing} className="focus-ring mb-3 inline-flex min-h-11 items-center gap-2 rounded-lg px-2 text-sm font-medium text-[var(--primary)] disabled:cursor-wait disabled:opacity-50" aria-label="Summarize this table">
