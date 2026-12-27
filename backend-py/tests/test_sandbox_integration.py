@@ -4,6 +4,7 @@ import os
 import secrets
 import uuid
 import re
+from pathlib import Path
 
 import pytest
 from dotenv import dotenv_values
@@ -583,6 +584,33 @@ def test_full_sandbox_flow(monkeypatch):
             "data": {"columns": ["quarter", "revenue"], "rows": [["Q1", 180], ["Q2", 150]]},
         })
         assert summary.status_code == 200, summary.text
+
+        # Match the production table, including its lack of a unique ID constraint.
+        admin_db = main._open_admin_database(dbname)
+        try:
+            admin_db.cursor.execute("CREATE TABLE public.students_marks (student_id INT, student_name TEXT, "
+                                    "subject VARCHAR(100), marks INT, marked_at TIMESTAMP)")
+            admin_db.transferPublicTableOwner("students_marks", role_name)
+            admin_db.ensureAuditTriggers()
+        finally:
+            admin_db.close()
+        main.redis_client.invalidateSchemaContext(dbname)
+        sample_prompt = (Path(__file__).parent / "fixtures" / "student_marks.txt").read_text(encoding="utf-8")
+        approvals = []
+        for _ in range(2):
+            review = client.post("/prompt2query", headers=tracker, json={"prompt": sample_prompt}).json()
+            assert review["data"]["type"] == "confirmation" and "_unique_columns" not in review["data"]
+            approvals.append(review["data"]["response"]["token"])
+        def student_rows():
+            return client.post("/tables/preview", headers=tracker, json={
+                "table": "students_marks", "sort": "student_id"}).json()["data"]
+        assert not student_rows()["rows"]
+        assert client.post("/confirm-operation", headers=tracker, json={"token": approvals[0]}).json()["status"] == 200
+        assert client.post("/confirm-operation", headers=tracker, json={"token": approvals[1]}).json()["status"] == 409
+        rows = student_rows()
+        assert len(rows["rows"]) == 50 and not rows["more"]
+        assert rows["rows"][0][0] == "1" and rows["rows"][-1][0] == "50"
+        assert client.delete("/chat-history", headers=tracker).json()["status"] == 200
 
         audit = client.get("/database-audit", headers=headers)
         versions = audit.json()["data"]["versions"]

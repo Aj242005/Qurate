@@ -12,6 +12,7 @@ import math
 import hashlib
 import time
 from agents.shortcuts import simple_request
+from agents.bulk import MAX_ROWS, SampleError, insert_count, sample_plan
 from collections.abc import Callable
 
 SQL_GENERATION_SYSTEM = """You are an expert PostgreSQL query generator for the Qurate platform.
@@ -31,6 +32,8 @@ Rules:
 - INSERT must use an explicit column list. Omit identity columns so PostgreSQL assigns them; omit unspecified optional columns. Values may be literals, DEFAULT, CURRENT_DATE, or CURRENT_TIMESTAMP. UPDATE must have a WHERE clause and may use those same simple values. Do not use RETURNING or ON CONFLICT.
 - Use only column names actually listed for the target table. If the user asks for a due date, store it in an existing date/timestamp column. Use CURRENT_TIMESTAMP for an existing created_at/updated_at column when it has no default.
 - Every data write and destructive operation will be shown to the user and require explicit confirmation before execution.
+- You have the complete available schema for the target. Return the actual SQL in this response. Never promise to check the schema or do work later. An empty sql for a requested change requires a specific question about missing information.
+- A bulk insert is one INSERT with all requested tuples in VALUES. Do not add comments, explanations, DO blocks, or ON CONFLICT clauses.
 - Use "graph" when the user asks for a chart, graph, or dashboard and the query returns one label and one numeric value. Otherwise use "table" for data results and "text" for clarification.
 - response_starter should be clear, friendly, and in the user's language. Do not claim findings before seeing results.
 - If clarification is needed, set sql to an empty string, presentation to "text", and put the question in response_starter.
@@ -503,8 +506,8 @@ class Agent:
             if not columns or len(columns) != len(set(columns)) or not set(columns).issubset(allowed_tables.get(target.name.casefold(), set())):
                 raise ValueError("INSERT must name valid columns in the target table")
             values = query.expression.expressions
-            if not values or len(values) > 100:
-                raise ValueError("INSERT is limited to 100 rows per request")
+            if not values or len(values) > MAX_ROWS:
+                raise ValueError(f"INSERT is limited to {MAX_ROWS} rows per request")
             for row in values:
                 cells = row.expressions if isinstance(row, exp.Tuple) else [row]
                 if len(cells) != len(columns) or any(not _simple_write_value(cell) for cell in cells):
@@ -720,11 +723,23 @@ class Agent:
             if selected_table and selected_table not in names:
                 return falseRes.ErrRes(status=400, message="Table unavailable", anotherValid={
                     "type": "text", "response": "This table is no longer available. Refresh the table map and choose another table."})
+            requested = insert_count(user_prompt)
+            if requested is not None and not 1 <= requested <= MAX_ROWS:
+                raise SampleError(f"Choose between 1 and {MAX_ROWS} rows per insert.")
             plan = simple_request(user_prompt, names, selected_table)
+            if requested and not plan:
+                tables, _ = self._schema_documents(validation_context)
+                plan = sample_plan(user_prompt, tables, selected_table)
+            write_request = bool(re.match(
+                r"^\s*(?:(?:can|could|would) you\s+)?(?:please\s+)?(?:insert|add|update|delete|drop|truncate|remove|create|alter|populate|seed)\b",
+                user_prompt, re.I,
+            ))
             history_string = "No prior conversation."
             if plan:
                 if progress:
-                    progress({"stage": "direct", "detail": "Using a built-in action for this request"})
+                    progress({"stage": "direct", "detail": (
+                        f"Checking {requested} generated rows against your table" if requested
+                        else "Using a built-in action for this request")})
                 if "type" in plan:
                     return trueRes.SuccessRes(status=200, message="Schema result", anotherValid=plan)
             else:
@@ -752,7 +767,17 @@ class Agent:
                     user_prompt, schema_context, history_string,
                     **({"scoped_views": True} if schema_name != "public" else {}),
                 )
+                if write_request and not plan["sql"].strip() and not plan["response_starter"].endswith("?"):
+                    if progress:
+                        progress({"stage": "repair", "detail": "The first response had no SQL. Requesting a concrete change."})
+                    plan = self._generate_plan(
+                        user_prompt, schema_context, history_string,
+                        correction="No SQL was supplied. Produce the requested statement now or ask a specific question ending in '?'.",
+                        **({"scoped_views": True} if schema_name != "public" else {}),
+                    )
             if not plan["sql"].strip():
+                if write_request and not plan["response_starter"].endswith("?"):
+                    raise SampleError("I couldn't prepare SQL for this change. Please specify the table, columns and values.")
                 return trueRes.SuccessRes(
                     status=200,
                     message="Agent requires clarification",
@@ -815,6 +840,19 @@ class Agent:
                         anotherValid={"type": "text", "response": f"I could not safely prepare that database operation: {str(error)[:180]}"}
                     )
 
+            preview = None
+            if requested and operation != "insert_rows":
+                raise SampleError("The generated plan was not an insert. Please check the table name and requested rows.")
+            if operation == "insert_rows":
+                statement = sqlglot.parse_one(sql, read="postgres")
+                tuples = statement.expression.expressions
+                if requested and len(tuples) != requested:
+                    raise SampleError(f"The plan contained {len(tuples)} of {requested} requested rows. Try a smaller batch.")
+                if len(tuples) > 1:
+                    preview = {
+                        "columns": [c.name for c in statement.this.expressions],
+                        "rows": [[v.sql(dialect="postgres") for v in row.expressions] for row in tuples],
+                    }
             if schema_name != "public" and operation not in (
                 "read", "insert_rows", "update_rows", "delete_rows", "delete_all_rows",
             ):
@@ -842,7 +880,8 @@ class Agent:
                     if operation == "delete_rows" else
                     f"Delete ALL rows from table '{table}'?" if operation == "delete_all_rows" else
                     f"Remove ALL rows from table '{table}'?" if operation == "truncate_table" else
-                    f"Add rows to table '{table}'?" if operation == "insert_rows" else
+                    f"Add {len(preview['rows'])} rows to table '{table}'?" if preview else
+                    f"Add 1 row to table '{table}'?" if operation == "insert_rows" else
                     f"Update matching rows in table '{table}'?" if operation == "update_rows" else
                     f"Create table '{table}' with {column}?" if operation == "create_table" else
                     f"Create view '{table}' from {column}?" if operation == "create_view" else
@@ -856,8 +895,10 @@ class Agent:
                     message="Confirmation required",
                     anotherValid={
                         "type": "confirmation",
-                        "response": {"action": operation, "table": table, "column": column, "message": description},
+                        "response": {"action": operation, "table": table, "column": column, "message": description,
+                                     **({"preview": preview} if preview else {})},
                         "_pending_sql": sql,
+                        **({"_unique_columns": plan["unique_columns"]} if plan.get("unique_columns") else {}),
                     },
                 )
 
@@ -902,6 +943,9 @@ class Agent:
                 anotherValid=formatted
             )
 
+        except SampleError as exc:
+            return falseRes.ErrRes(status=422, message="Change not prepared",
+                                   anotherValid={"type": "text", "response": f"{exc} Nothing was changed."})
         except requests.RequestException as exc:
             # Keep upstream response bodies, account IDs and credentials out of chat.
             # A provider 401/404 must not be mistaken for a Qurate session failure.

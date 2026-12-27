@@ -275,6 +275,9 @@ export const sendPrompt = createAsyncThunk(
       }
       return rejectWithValue(res.data?.message || 'Failed to get response');
     } catch (error) {
+      if (error instanceof TypeError || (error instanceof DOMException && error.name === 'NetworkError')) {
+        return rejectWithValue('The connection was interrupted. Check this chat before retrying. Changes still require confirmation.');
+      }
       return rejectWithValue(error instanceof Error ? error.message : 'Could not reach Qurate. Please try again.');
     }
   },

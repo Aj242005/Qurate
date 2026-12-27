@@ -12,6 +12,7 @@ interface ConfirmationData {
   details: string;
   token: string;
   requires_code?: boolean;
+  preview?: { columns: string[]; rows: string[][] };
 }
 
 export default function ConfirmationMessage({ data }: { data: ConfirmationData }) {
@@ -56,14 +57,24 @@ export default function ConfirmationMessage({ data }: { data: ConfirmationData }
     <div className="flex justify-start">
       <div className="max-w-[94%] rounded-2xl rounded-tl-md border border-amber-500/30 bg-[var(--card)] p-4">
         <div className="mb-2 flex items-center gap-2 text-sm font-semibold text-amber-600">
-          <AlertTriangle size={16} /> Please confirm this change
+          <AlertTriangle size={16} /> {finished ? 'Change applied' : 'Please confirm this change'}
         </div>
-        <p className="mb-3 text-sm text-[var(--foreground)]">{data.message}</p>
+        {!finished && <p className="mb-3 text-sm text-[var(--foreground)]">{data.message}</p>}
+        {data.preview && !finished && <div className="row-grid mb-3 max-h-64 overflow-auto rounded-md border border-[var(--border)]"
+          role="region" aria-label="Rows to insert" tabIndex={0}>
+          <table>
+            <thead><tr>{data.preview.columns.map(c => <th key={c} className="px-2.5">{c}</th>)}</tr></thead>
+            <tbody>{data.preview.rows.map((row, index) => <tr key={index}>
+              {row.map((value, i) => <td key={i} title={value}>{value.startsWith("'") && value.endsWith("'")
+                ? value.slice(1, -1).replaceAll("''", "'") : value}</td>)}
+            </tr>)}</tbody>
+          </table>
+        </div>}
         <details className="mb-3 text-xs text-[var(--muted-foreground)]">
           <summary className="cursor-pointer">Review the exact change</summary>
-          <pre className="mt-2 max-w-full overflow-x-auto rounded-lg bg-[var(--accent)]/50 p-2">{data.details}</pre>
+          <pre className="mt-2 max-h-64 max-w-full overflow-auto whitespace-pre-wrap wrap-anywhere rounded-lg bg-[var(--accent)]/50 p-2">{data.details}</pre>
         </details>
-        {data.requires_code && <p className="mb-3 text-xs text-[var(--muted-foreground)]">Deleting a table or all its rows requires a code from the workspace owner's email.</p>}
+        {!finished && data.requires_code && <p className="mb-3 text-xs text-[var(--muted-foreground)]">Deleting a table or all its rows requires a code from the workspace owner's email.</p>}
         {notice && <p role="status" className="mb-3 text-sm text-[var(--muted-foreground)]">{notice}</p>}
         {!finished && (data.requires_code && !codeRequested ? (
           <button type="button" onClick={requestCode} disabled={busy} className="rounded-lg bg-[var(--primary)] px-3 py-2 text-sm font-semibold text-[var(--primary-foreground)] disabled:opacity-50">{busy ? 'Sending code…' : 'Email approval code'}</button>

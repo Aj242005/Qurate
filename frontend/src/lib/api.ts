@@ -292,10 +292,10 @@ export async function apiPrompt(prompt: string, id: string, table: string | unde
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
-  let result: PromptResponse | undefined;
   while (true) {
     const { value, done } = await reader.read();
     buffer += decoder.decode(value, { stream: !done });
+    buffer = buffer.replace(/\r\n/g, '\n');
     let boundary: number;
     while ((boundary = buffer.indexOf('\n\n')) >= 0) {
       const frame = buffer.slice(0, boundary).replace(/\r/g, '');
@@ -309,13 +309,16 @@ export async function apiPrompt(prompt: string, id: string, table: string | unde
           onProgress?.(parsed as QueryProgress);
         }
       }
-      if (event === 'result') result = parsed as PromptResponse;
+      if (event === 'result') {
+        // We have the terminal event. A later transport reset must not discard an approval.
+        void reader.cancel().catch(() => undefined);
+        return { ok: true, status: 200, data: parsed as PromptResponse, headers: res.headers };
+      }
       if (event === 'error') throw new Error(String(parsed));
     }
     if (done) break;
   }
-  if (!result) throw new Error('Query stream ended without a result');
-  return { ok: true, status: 200, data: result, headers: res.headers };
+  throw new Error('The connection closed before your answer arrived. Check this chat before retrying.');
 }
 
 export async function apiSummarizeResult(type: 'table' | 'graph', starter: string, data: unknown) {

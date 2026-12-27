@@ -31,6 +31,7 @@ from postgresdb.main_postgres import Postgres, _safe_db_name
 from postgresdb import member_access
 from agents.agent import Agent
 from agents.shortcuts import greeting
+from agents.bulk import check_conflicts, SampleError
 from src.explorer import browse
 from agents.snapshots import SnapshotStore
 from src.billing import Billing, routes as billing_routes
@@ -634,6 +635,7 @@ async def _prompt2query_handler(body: promptModel.PromptRequest, request: Reques
         token = secrets.token_urlsafe(32)
         pending = {
             "conversation_id": conversation_id,
+            "unique_columns": typed_response.pop("_unique_columns", []),
             "user_id": user_id,
             "database": dbname,
             "sql": pending_sql,
@@ -698,7 +700,12 @@ async def prompt2query_stream(body: promptModel.PromptRequest, request: Request,
 
     async def stream():
         while True:
-            message = await events.get()
+            try:
+                message = await asyncio.wait_for(events.get(), timeout=7)
+            except asyncio.TimeoutError:
+                # SSE comment keeps idle connections open without inventing progress.
+                yield ": keep-alive\n\n"
+                continue
             if message is None:
                 break
             yield f"event: progress\ndata: {json.dumps(message)}\n\n"
@@ -1082,6 +1089,14 @@ async def confirm_operation(body: promptModel.ConfirmOperationRequest, request: 
             action != "create_table" and column != pending.get("column")
         ):
             return {"status": 403, "message": "The operation changed and must be reviewed again"}
+
+        if action == "insert_rows" and pending.get("unique_columns"):
+            # Run through the member's view, with the same lock as the snapshot and write.
+            try:
+                check_conflicts(user_db.cursor, _request_schema_name(request, user_id),
+                                table, sql, pending["unique_columns"])
+            except SampleError as exc:
+                return {"status": 409, "message": f"{exc} Nothing was changed."}
 
         role_name, _ = _database_role(dbname)
         admin_db = _open_admin_database(dbname)

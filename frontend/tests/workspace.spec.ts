@@ -139,3 +139,43 @@ test('phone uses full width for tables and switches to the same chat', async ({p
   await expect(page.getByRole('cell',{name:'90'})).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
 });
+
+test('bulk approvals show all rows and stay pending until explicitly confirmed', async ({page}) => {
+  await setup(page);
+  let commits = 0;
+  const data = {status:200, data:{type:'confirmation', response:{
+    action:'insert_rows', table:'students_marks', message:'Add 50 rows to table students_marks?',
+    details:'INSERT INTO students_marks ...', token:'demo',
+    preview:{columns:['student_id','student_name','subject','marks','marked_at'],
+      rows:Array.from({length:50}, (_,i)=>[String(i+1),"'Demo " + (i+1) + "'","'Computer Science'",'87',"'2026-11-13 12:30:00'"])},
+  }}};
+  await page.route('**/prompt2query/stream', route => route.fulfill({
+    contentType:'text/event-stream',body:': keep-alive\r\n\r\nevent: result\r\ndata: ' + JSON.stringify(data) + '\r\n\r\n',
+  }));
+  await page.route('**/confirm-operation', route => {
+    commits += 1;
+    expect(route.request().headers()['x-chat-id']).toBe(sales);
+    return route.fulfill({json:{status:200,data:{response:'Added 50 rows.'}}});
+  });
+  await page.getByLabel('Ask Qurate about your data').fill('Insert 50 fictional students');
+  await button(page,'Send prompt').click();
+  const preview = page.getByRole('region', {name:'Rows to insert'});
+  await expect(preview.locator('tbody tr')).toHaveCount(50);
+  await expect(preview.getByText('Demo 50')).toBeAttached();
+  expect(commits).toBe(0);
+  await button(page,'Confirm change').click();
+  await expect(page.getByText('Added 50 rows.')).toBeVisible();
+  await expect(button(page,'Confirm change')).toHaveCount(0);
+  expect(commits).toBe(1);
+});
+test('interrupted stream shows recovery and never automatically resubmits', async ({page}) => {
+  const calls = await setup(page);
+  await page.route('**/prompt2query/stream', route => route.abort('failed'), {times:1});
+  await page.getByLabel('Ask Qurate about your data').fill('Insert 50 students');
+  await button(page,'Send prompt').click();
+  await expect(page.getByRole('alert')).toContainText('connection was interrupted');
+  expect(calls).toHaveLength(0);
+  await button(page,'Try again').click();
+  await expect(page.getByText('Your result')).toBeVisible();
+  expect(calls).toEqual([{id:sales,prompt:'Insert 50 students'}]);
+});
