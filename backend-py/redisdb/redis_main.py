@@ -6,7 +6,21 @@ import hmac
 from models import userModel, falseRes, trueRes
 
 class RedisBasic:
-    def __init__(self, host=None):
+    def __init__(self, host=None, database=None):
+        url = os.getenv("REDIS_URL") or os.getenv("KV_URL")
+        if not host and url:
+            if os.getenv("ENVIRONMENT") == "production" and not url.startswith("rediss://"):
+                raise RuntimeError("Hosted Redis must use TLS")
+            self.redisClient = redis.Redis.from_url(
+                url, decode_responses=True, socket_connect_timeout=5, socket_timeout=8,
+            )
+            return
+        if not host and os.getenv("SESSION_STORE") == "auto" and not os.getenv("REDIS_HOST"):
+            if os.getenv("DODO_ENVIRONMENT", "disabled") != "disabled":
+                raise RuntimeError("Redis is required before enabling billing")
+            from redisdb.atlas_cache import AtlasCache
+            self.redisClient = AtlasCache(database)
+            return
         host = host or os.getenv("REDIS_HOST", "localhost")
         port = int(os.getenv("REDIS_PORT", "6379"))
         self.redisClient = redis.Redis(host=host, port=port, decode_responses=True)

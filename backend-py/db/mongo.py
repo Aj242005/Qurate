@@ -3,12 +3,13 @@ from pymongo.errors import DuplicateKeyError
 from models import userModel
 import datetime
 import hashlib
+import os
 
 
 class MongoDB:
     def __init__(self, uri: str):
         self.mongoclient = MongoClient(uri)
-        self.database = self.mongoclient["main-db"]
+        self.database = self.mongoclient[os.getenv("MONGO_DB_NAME") or "main-db"]
         self.collection = self.database["user"]
         self.collection.create_index("email", unique=True)
         self.chat_collection = self.database["chat_history"]

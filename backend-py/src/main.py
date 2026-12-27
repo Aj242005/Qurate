@@ -46,7 +46,8 @@ access_duration  = int(_clean_env(os.getenv("ACCESS_TOKEN_DURATION", "60")))
 refresh_secret   = _clean_env(os.getenv("REFRESH_TOKEN_SECRET_KEY") or os.getenv("REFRESH_TOKNE_SECRET_KEY"))
 refresh_duration = int(_clean_env(os.getenv("REFRESH_TOKEN_DURATION", "30")))
 postgres_pass    = _clean_env(os.getenv("POSTGRES_PASSWORD"))
-postgres_host    = _clean_env(os.getenv("POSTGRES_HOST", "localhost"))
+# Database creation, per-role logins and advisory locks require a direct connection.
+postgres_host    = _clean_env(os.getenv("PGHOST_UNPOOLED") or os.getenv("POSTGRES_HOST", "localhost"))
 postgres_user    = _clean_env(os.getenv("POSTGRES_USER", "defaultUser@Qurate"))
 postgres_port    = int(_clean_env(os.getenv("POSTGRES_PORT", "5432")))
 postgres_role_secret = _clean_env(os.getenv("POSTGRES_APP_ROLE_SECRET") or postgres_pass)
@@ -57,7 +58,8 @@ public_app_url = _clean_env(os.getenv("PUBLIC_APP_URL")).rstrip("/")
 resend_api_key = _clean_env(os.getenv("RESEND_API_KEY"))
 resend_from_email = _clean_env(os.getenv("RESEND_FROM_EMAIL"))
 
-server = FastAPI()
+app = FastAPI()
+server = app
 
 cors_origins = [
     origin.strip().rstrip("/")
@@ -81,14 +83,14 @@ server.state.user_lookup = mongo_db.retreieveUserInfo
 server.state.workspace_lookup = mongo_db.getWorkspace
 access_token  = JWToken(secret=access_secret,  duration=access_duration,  typeof="access")
 refresh_token = JWToken(secret=refresh_secret, duration=refresh_duration, typeof="refresh")
-redis_client  = RedisBasic()
+redis_client  = RedisBasic(database=mongo_db.database)
 billing = Billing(mongo_db.database, redis_client.redisClient)
 server.include_router(billing_routes(billing, access_token))
 llm_agent     = Agent(
     api_key=openrouter_api, model=openrouter_model,
     schema_cache=redis_client, vector_store=mongo_db,
 )
-snapshot_store = SnapshotStore(postgres_role_secret)
+snapshot_store = SnapshotStore(postgres_role_secret, database=mongo_db.database)
 
 def _database_role(dbname: str) -> tuple[str, str]:
     role_name = "q_" + hashlib.sha256(dbname.encode("utf-8")).hexdigest()[:32]
@@ -242,7 +244,7 @@ def signUp(user: userModel.UserRes):
     try:
         _provision_user_db(user.email)
     except Exception as e:
-        print(f"[ERROR] Could not provision sandbox DB for {user.email}: {e}")
+        logging.error("Could not provision workspace (%s)", type(e).__name__)
         raise HTTPException(status_code=503, detail="Your workspace could not be created. Please try again.")
 
     return mongo_db.addUserInfoToDB(user_model)
@@ -1253,11 +1255,6 @@ async def clearChatHistory(request: Request, verifiedObj: dict):
     user_id = request.state.conversation_id
     res     = mongo_db.clearChatHistory(user_id=user_id)
     return res
-
-
-@server.get("/random-unit-testing-route")
-def unit_testing():
-    return {"message": "random something very bad"}
 
 
 @server.post("/upload-excel")

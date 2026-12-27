@@ -1,0 +1,12 @@
+.env
+.env.*
+.venv
+venv
+nature
+.pytest_cache
+**/__pycache__
+**/*.pyc
+tests
+evals
+snapshot-worker
+*.log

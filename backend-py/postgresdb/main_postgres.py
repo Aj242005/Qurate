@@ -253,26 +253,35 @@ class Postgres:
                 anotherValid=str(e)
             )
 
+    def ensureWorkspaceRole(self, role_name: str, role_password: str) -> None:
+        self.cursor.execute(
+            "SELECT rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls "
+            "OR rolinherit OR EXISTS (SELECT FROM pg_auth_members WHERE member=r.oid) "
+            "FROM pg_roles r WHERE rolname=%s", (role_name,)
+        )
+        existing = self.cursor.fetchone()
+        if existing and existing[0]:
+            raise PermissionError("Unexpected privileges on workspace login")
+        # A managed CREATEROLE admin cannot set SUPERUSER flags on an existing
+        # login. Check them above and fail closed on unexpected role membership.
+        command = ("ALTER ROLE {} LOGIN PASSWORD {}" if existing else
+                   "CREATE ROLE {} LOGIN PASSWORD {} NOSUPERUSER NOCREATEDB NOCREATEROLE "
+                   "NOINHERIT NOREPLICATION NOBYPASSRLS")
+        self.cursor.execute(pgsql.SQL(command).format(pgsql.Identifier(role_name), pgsql.Literal(role_password)))
+        # The admin must be able to transfer ownership and SET ROLE for approved
+        # view writes. This grant is one-way, from the workspace to the admin.
+        self.cursor.execute("SELECT rolsuper FROM pg_roles WHERE rolname=current_user")
+        if not self.cursor.fetchone()[0]:
+            self.cursor.execute(pgsql.SQL("GRANT {} TO CURRENT_USER WITH INHERIT TRUE, SET TRUE").format(
+                pgsql.Identifier(role_name)
+            ))
+
     def provisionUserDatabase(self, db_name: str, role_name: str, role_password: str) -> None:
         """Provision a database-scoped login and migrate existing public objects to it."""
         user_db = None
         self.cursor.execute("SELECT pg_advisory_lock(hashtext(%s))", (db_name,))
         try:
-            self.cursor.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (role_name,))
-            if self.cursor.fetchone():
-                self.cursor.execute(
-                    pgsql.SQL(
-                    "ALTER ROLE {} LOGIN PASSWORD {} NOSUPERUSER NOCREATEDB NOCREATEROLE "
-                        "NOINHERIT NOREPLICATION NOBYPASSRLS"
-                ).format(pgsql.Identifier(role_name), pgsql.Literal(role_password))
-                )
-            else:
-                self.cursor.execute(
-                    pgsql.SQL(
-                    "CREATE ROLE {} LOGIN PASSWORD {} NOSUPERUSER NOCREATEDB NOCREATEROLE "
-                        "NOINHERIT NOREPLICATION NOBYPASSRLS"
-                ).format(pgsql.Identifier(role_name), pgsql.Literal(role_password))
-                )
+            self.ensureWorkspaceRole(role_name, role_password)
 
             self.cursor.execute("SELECT 1 FROM pg_database WHERE datname = %s", (db_name,))
             if not self.cursor.fetchone():

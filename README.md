@@ -518,7 +518,20 @@ PORT=1008
 
 ## ☁️ Deployment
 
-### Render backend
+### Vercel backend
+
+The [hosted frontend](https://qurate-jet.vercel.app) calls the [FastAPI deployment](https://qurate-api.vercel.app). Both Vercel projects track this repository. Use the [FastAPI preset](https://vercel.com/docs/frameworks/backend/fastapi) and root directory `backend-py` for the API. The entry point is `src/main.py` with the exported `app`. The local Docker entry point continues to use `server`.
+
+Configure the API project with production secrets only. Keep real credentials out of the frontend and repository.
+
+- Set `ENVIRONMENT=production`, `PUBLIC_APP_URL` and `CORS_ALLOWED_ORIGINS` to match the frontend deployment. Set separate access, refresh, procedure and PostgreSQL role secrets. Supply Atlas, OpenRouter and Resend credentials in server-side environment variables.
+- Use `MONGO_DB_NAME=qurate-vercel` for hosted data. Local development uses `main-db`. Accounts, SQL databases and session state are separate. No migration runs on deploy.
+- The Neon integration supplies `PGHOST_UNPOOLED`, `POSTGRES_USER` and `POSTGRES_PASSWORD`. Set `PGSSLMODE=require` and `PGCONNECT_TIMEOUT=10`. Use a direct PostgreSQL connection with database and role creation privileges for provisioning and advisory locks.
+- For the free beta, set `SESSION_STORE=auto` and leave `REDIS_HOST` unset. The API uses shared expiring Atlas records when neither Redis URL is configured. Connecting a TLS Redis service via `REDIS_URL` or `KV_URL` takes precedence on the next deploy and invalidates earlier refresh sessions and pending confirmations. Redis is required for paid billing.
+- Set `SNAPSHOTS_ENABLED=true`, `SNAPSHOT_BACKEND=gridfs` and a stable, backed-up `SNAPSHOT_ENCRYPTION_KEY` containing 32 random bytes encoded as URL-safe base64. Before a confirmed change or import, the Linux function runs PostgreSQL 18 pg_dump and stores a QSNAP1 encrypted archive in the `workspace_snapshots` GridFS bucket. The archive ID is the path in the PostgreSQL version ledger. Keep the key separate from the archive. Failure to preserve the previous state blocks the change. Monitor Atlas capacity and export backups independently.
+- Keep `DODO_ENVIRONMENT=disabled` for personal testing on [Vercel Hobby](https://vercel.com/pricing). Review hosting eligibility and [billing checks](docs/billing.md) before a commercial launch. The default [function request limit](https://vercel.com/docs/functions/limitations) is 4.5 MB including upload form overhead.
+
+### Alternative Render backend
 
 The root `render.yaml` targets Render's free web-service and Key Value plans. Create a Blueprint from this repository in Render and enter the prompted secrets in Render's dashboard; never commit `backend-py/.env`. The PostgreSQL server is external because Qurate provisions a separate database and restricted role for each account. Configure `POSTGRES_HOST`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, and `POSTGRES_PORT` for a PostgreSQL administrator allowed to create roles and databases, and allow Render network access to that host. MongoDB and OpenRouter credentials are also entered during Blueprint setup.
 
@@ -528,9 +541,9 @@ Set `CORS_ALLOWED_ORIGINS` to the exact Vercel production origin (comma-separate
 
 ### Vercel frontend CI/CD
 
-Import `Aj242005/Qurate` into Vercel and set the project **Root Directory** to `frontend`. Add `VITE_BASE_URL` in the Vercel production and preview environments, pointing to the Render API URL without a trailing slash. Each push to the connected GitHub branch then triggers Vercel's automatic build and deployment. The frontend build fails at request time with a clear configuration error if `VITE_BASE_URL` is missing; it does not silently call the retired DuckDNS endpoint.
+Import `Aj242005/Qurate` into Vercel and set the project **Root Directory** to `frontend`. Set `VITE_BASE_URL=https://qurate-api.vercel.app` and rebuild after changes. Each push to the connected GitHub branch triggers Vercel's deployment checks.
 
-After the first Render and Vercel deploys, set the exact Vercel domain in Render's `CORS_ALLOWED_ORIGINS` and redeploy the API. If Vercel previews are used, add each required preview origin explicitly or disable cross-origin API access for previews.
+Only the exact frontend origins listed in the backend's `CORS_ALLOWED_ORIGINS` can use the API from a browser. Add trusted preview origins individually if needed.
 
 ## 🤝 Contributing
 

@@ -74,3 +74,6 @@ coverage.xml
 #mine
 start.dev.sh
 start.dev.py
+.vercel
+.env*
+!.env.example

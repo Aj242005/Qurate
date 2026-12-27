@@ -24,16 +24,7 @@ def sync_member_views(
     cluster = Postgres(password=admin_password, dbname="postgres", host=host, port=port, user=admin_user)
     try:
         cluster.cursor.execute("SELECT pg_advisory_lock(hashtext(%s))", (role_name,))
-        cluster.cursor.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (role_name,))
-        if cluster.cursor.fetchone():
-            cluster.cursor.execute(pgsql.SQL("ALTER ROLE {} LOGIN PASSWORD {}").format(
-                pgsql.Identifier(role_name), pgsql.Literal(password),
-            ))
-        else:
-            cluster.cursor.execute(pgsql.SQL(
-                "CREATE ROLE {} LOGIN PASSWORD {} NOSUPERUSER NOCREATEDB NOCREATEROLE "
-                "NOINHERIT NOREPLICATION NOBYPASSRLS"
-            ).format(pgsql.Identifier(role_name), pgsql.Literal(password)))
+        cluster.ensureWorkspaceRole(role_name, password)
     finally:
         cluster.cursor.execute("SELECT pg_advisory_unlock(hashtext(%s))", (role_name,))
         cluster.close()
